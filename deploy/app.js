@@ -2,9 +2,9 @@ const FUNGIO_OPTS = ['DIRECTOR(A)','ASESOR(A)/REVISOR(A)'];
 const GRADOS = [{v:'Licenciatura', n:3},{v:'Maestría', n:4},{v:'Doctorado', n:5}];
 
 let sb = null;
-let authRol = 'usuario';
-// Pruebas: false entra directo. Ponlo en true para volver a pedir inicio de sesión.
-const LOGIN_ACTIVO = false;
+let authRol = 'consulta';
+let sessionUser = null;
+let adminMarkupStripped = false;
 const APP_BASE = (() => {
   const s = document.querySelector('script[src*="app.js"]');
   if (s) {
@@ -20,37 +20,192 @@ function assetUrl(path){
   const p = path.startsWith('/') ? path : '/' + path;
   return APP_BASE + p;
 }
-let authMode = 'login';
 let alumnos = [];
 let docentes = [];
 let expedientes = [];
 let emitidos = [];
 let mysqlOk = false;
+let demoMode = false;
 const DOC_TIPOS=['Tesis (texto final)','Acta de examen','Oficio','Constancia','Otro'];
-function currentRole(){ return document.body.classList.contains('role-admin') ? 'admin' : 'usuario'; }
+function currentRole(){ return sessionUser && sessionUser.rol === 'admin' ? 'admin' : (sessionUser ? 'consulta' : 'invitado'); }
 function isAdminUi(){ return currentRole()==='admin'; }
 function apiHeaders(){
-  return { 'Content-Type':'application/json', 'X-Rol': currentRole(), 'X-Usuario': isAdminUi() ? 'Administrador' : 'Usuario' };
+  return { 'Content-Type':'application/json' };
+}
+function throwApi(res, data, fallback){
+  if (res.status === 401) {
+    sessionUser = null;
+    showGuest();
+  }
+  const err = new Error(data.error || fallback);
+  err.status = res.status; err.data = data;
+  throw err;
+}
+function isAuthApi(path){
+  return /^\/api\/auth\//.test(String(path).split('?')[0]);
+}
+function demoFilter(rows, q, fields){
+  const n = norm(q);
+  if (!n) return rows;
+  return rows.filter(r => fields.some(f => norm(String(r[f] ?? '')).includes(n)));
+}
+function demoGet(path){
+  const D = window.DEMO_DATA || {};
+  const u = new URL(path, 'http://demo.local');
+  const p = (u.pathname.replace(/\/$/, '') || '/');
+  const q = (u.searchParams.get('q') || '').trim();
+  const page = Math.max(1, parseInt(u.searchParams.get('page') || '1', 10) || 1);
+  const limit = Math.min(500, Math.max(1, parseInt(u.searchParams.get('limit') || '50', 10) || 50));
+  const slice = (rows) => {
+    const total = rows.length;
+    const start = (page - 1) * limit;
+    return { rows: rows.slice(start, start + limit), total, page };
+  };
+  if (p === '/api/salud') return { ok: true, demo: true };
+  if (p === '/api/conteos') {
+    return { bd: (D.bd || []).length, docentes: (D.docentes || []).length, alumnos: (D.alumnos || []).length, bd_asignacion: (D.asignacion || []).length, v_alumnos: (D.alumnos || []).length };
+  }
+  if (p === '/api/filtros') {
+    const bd = D.bd || [];
+    const uniq = (arr) => [...new Set(arr.filter(Boolean))];
+    return {
+      anios: uniq(bd.map(r => r.anio)).sort((a,b)=>b-a),
+      grados: uniq(bd.map(r => r.grado)),
+      ciudades: uniq(bd.map(r => r.ciudad)),
+      programas: uniq(bd.map(r => r.programa)),
+      puntos: uniq(bd.map(r => r.punto))
+    };
+  }
+  if (p === '/api/alumnos' || p === '/api/alumnos/buscar') {
+    return slice(demoFilter(D.alumnos || [], q, ['nombre', 'matricula']));
+  }
+  if (p === '/api/docentes' || p === '/api/docentes/buscar') {
+    return slice(demoFilter(D.docentes || [], q, ['nombre', 'num_empleado']));
+  }
+  const docId = p.match(/^\/api\/docentes\/(\d+)$/);
+  if (docId) {
+    const docente = (D.docentes || []).find(d => String(d.id) === docId[1]);
+    if (!docente) { const err = new Error('Docente no encontrado'); err.status = 404; throw err; }
+    const filas = (D.bd || []).filter(r => String(r.docente_id) === docId[1] || r.docente === docente.nombre);
+    return { docente, filas };
+  }
+  if (p === '/api/bd') {
+    let rows = D.bd || [];
+    const anio = u.searchParams.get('anio');
+    const grado = u.searchParams.get('grado');
+    const ciudad = u.searchParams.get('ciudad');
+    const programa = u.searchParams.get('programa');
+    const punto = u.searchParams.get('punto');
+    if (anio) rows = rows.filter(r => String(r.anio) === anio);
+    if (grado && grado !== 'Todos') rows = rows.filter(r => r.grado === grado);
+    if (ciudad && ciudad !== 'Todas') rows = rows.filter(r => r.ciudad === ciudad);
+    if (programa && programa !== 'Todos') rows = rows.filter(r => r.programa === programa);
+    if (punto && punto !== 'Todos') rows = rows.filter(r => r.punto === punto);
+    rows = demoFilter(rows, q, ['alumno', 'titulo_tesis', 'docente', 'folio']);
+    return slice(rows);
+  }
+  if (p === '/api/actividad') {
+    return { rows: D.actividad || [], anios: [2025, 2024, 2023], ciudades: ['Chihuahua', 'Juárez'] };
+  }
+  if (p === '/api/historial') {
+    return { rows: D.historial || [] };
+  }
+  if (p === '/api/asignacion') {
+    let rows = D.asignacion || [];
+    rows = demoFilter(rows, q, ['nombre_alumno', 'matricula', 'nombre_docente', 'folio_a', 'folio_m']);
+    return Object.assign(slice(rows), { anios: [2024], estatuses: ['Activo'] });
+  }
+  if (p === '/api/asignacion/oficio') {
+    const folio = (u.searchParams.get('folio') || '').trim();
+    const rows = (D.asignacion || []).filter(r => r.folio_a === folio || r.folio_m === folio);
+    if (!rows.length) return { found: false };
+    return { found: true, tipo: u.searchParams.get('tipo') || 'Alumno', rows, relacionados: [] };
+  }
+  if (p === '/api/constancias') {
+    const folio = (u.searchParams.get('folio') || '').trim();
+    const filas = (D.bd || []).filter(r => String(r.folio) === folio);
+    if (!filas.length) return { found: false };
+    const t = filas[0];
+    const docentes = filas.map(r => {
+      const d = (D.docentes || []).find(x => x.nombre === r.docente) || {};
+      return { nombre: r.docente, fungio: r.fungio, docente_id: r.docente_id, sexo: d.sexo, num_empleado: d.num_empleado };
+    });
+    return { found: true, tesis: [{
+      anio: t.anio, alumno: t.alumno, titulo_tesis: t.titulo_tesis, grado: t.grado,
+      fecha_elaboracion: t.fecha_elaboracion, programa: t.programa, ciudad: t.ciudad,
+      no_tesis: t.no_tesis, no_caja: t.no_caja, folio: t.folio, punto: t.punto,
+      docentes, alumnos: (D.alumnos || []).filter(a => a.nombre === t.alumno)
+    }] };
+  }
+  if (p === '/api/constancias/concentrado') {
+    const nombre = (u.searchParams.get('nombre') || '').trim();
+    const persona = u.searchParams.get('persona') || 'docente';
+    const tipos = (u.searchParams.get('tipos') || '').split(',').map(s => s.trim()).filter(Boolean);
+    let filas = D.bd || [];
+    if (persona === 'alumno') filas = filas.filter(r => r.alumno === nombre);
+    else filas = filas.filter(r => r.docente === nombre);
+    const rows = [];
+    filas.forEach(r => {
+      const tipo = (r.punto || '').startsWith('3.3.2') ? '3.3.2' : ((r.punto || '').startsWith('3.3.3') ? '3.3.3' : '3.3.1');
+      if (tipos.length && !tipos.includes(tipo)) return;
+      const d = (D.docentes || []).find(x => x.nombre === r.docente) || {};
+      rows.push({
+        tipo, folio: r.folio, docente: r.docente, empleado: d.num_empleado || '—', sexo: d.sexo,
+        fungio: r.fungio, alumno: r.alumno, grado: r.grado, titulo_tesis: r.titulo_tesis,
+        fecha_elaboracion: r.fecha_elaboracion
+      });
+    });
+    const conteos = { '3.3.1': 0, '3.3.2': 0, '3.3.3': 0 };
+    rows.forEach(r => { if (conteos[r.tipo] != null) conteos[r.tipo]++; });
+    return { total: rows.length, rows, conteos, limitado: false };
+  }
+  return { rows: [], total: 0 };
 }
 async function apiGet(path){
-  const res = await fetch(assetUrl(path), { headers: apiHeaders() });
+  if (demoMode && !isAuthApi(path)) return demoGet(path);
+  const res = await fetch(assetUrl(path), { headers: apiHeaders(), credentials: 'include' });
   const data = await res.json().catch(()=>({}));
-  if (!res.ok) {
-    const err = new Error(data.error || 'Error al consultar MySQL');
-    err.status = res.status; err.data = data;
-    throw err;
-  }
+  if (!res.ok) throwApi(res, data, 'Error al consultar MySQL');
   return data;
 }
 async function apiSend(path, method, body){
-  const res = await fetch(assetUrl(path), { method, headers: apiHeaders(), body: body!=null ? JSON.stringify(body) : undefined });
-  const data = await res.json().catch(()=>({}));
-  if (!res.ok) {
-    const err = new Error(data.error || 'Error al guardar');
-    err.status = res.status; err.data = data;
+  if (demoMode && !isAuthApi(path)) {
+    if (path.split('?')[0] === '/api/historial' && method === 'POST') {
+      const D = window.DEMO_DATA || (window.DEMO_DATA = {});
+      D.historial = D.historial || [];
+      D.historial.unshift({
+        id: Date.now(), tipo: body && body.tipo, valor_anterior: body && body.valor_anterior,
+        valor_nuevo: body && body.valor_nuevo, usuario: 'Invitado', detalle: body && body.detalle,
+        creado_en: new Date().toISOString().slice(0,19).replace('T',' ')
+      });
+      return { ok: true };
+    }
+    const err = new Error('Demostración: no se crea, edita ni elimina nada en la base real.');
+    err.status = 403;
     throw err;
   }
+  const res = await fetch(assetUrl(path), { method, headers: apiHeaders(), credentials: 'include', body: body!=null ? JSON.stringify(body) : undefined });
+  const data = await res.json().catch(()=>({}));
+  if (!res.ok) throwApi(res, data, 'Error al guardar');
   return data;
+}
+async function apiUpload(path, formData){
+  if (demoMode) {
+    const err = new Error('Demostración: no se suben archivos a la base real.');
+    err.status = 403;
+    throw err;
+  }
+  const res = await fetch(assetUrl(path), { method: 'POST', credentials: 'include', body: formData });
+  const data = await res.json().catch(()=>({}));
+  if (!res.ok) throwApi(res, data, 'Error al subir archivo');
+  return data;
+}
+function archivosCellHtml(row){
+  const list = row.archivos || [];
+  if (!list.length) return 'Sin archivos';
+  return `<ul class="archivos-lista">${list.map(a=>a.disponible===false
+    ? `<li>${esc(a.nombre_original)}</li>`
+    : `<li><a class="archivo-dl" href="${assetUrl('/descargar_archivo.php?id='+encodeURIComponent(a.id))}" download="${esc(a.nombre_original)}">${esc(a.nombre_original)}</a></li>`).join('')}</ul>`;
 }
 
 const norm = s => (s||'').toLocaleLowerCase('es');
@@ -58,7 +213,7 @@ const sortByNombre = arr => arr.sort((a,b)=>a.nombre.localeCompare(b.nombre,'es'
 const getDocente = nombre => docentes.find(d=>d.nombre===nombre);
 const getAlumno = nombre => alumnos.find(a=>a.nombre===nombre);
 function toast(msg){ const t=document.getElementById('toast'); t.textContent=msg; t.classList.add('show'); clearTimeout(toast._h); toast._h=setTimeout(()=>t.classList.remove('show'), 2400); }
-function showAuthMsg(msg){ const el=document.getElementById('auth-msg'); el.hidden=!msg; el.textContent=msg||''; }
+function showAuthMsg(msg){ const el=document.getElementById('auth-msg'); if(!el) return; el.hidden=!msg; el.textContent=msg||''; }
 function needSb(){ if(sb) return true; toast('Configura SUPABASE_KEY en config.js'); return false; }
 function dateOrNull(v){ return v || null; }
 function mapAlumno(row){ return { id:row.id, nombre:row.nombre, matricula:row.matricula||'', sexo:row.sexo||'', tipo:row.tipo||'', fechaReg:row.fecha_reg||'' }; }
@@ -71,7 +226,7 @@ async function loadAll(){
       const docs = await apiGet('/api/docentes?page=1&limit=500');
       docentes = (docs.rows || []).map(row => ({
         id: row.id, nombre: row.nombre, empleado: row.num_empleado, telefono: row.telefono || '',
-        correo: row.correo || '', sexo: row.sexo || '', grado: '', fechaReg: '', tesis: Number(row.no_tesis) || 0
+        correo: row.correo || '', sexo: row.sexo || '', grado: row.grado || '', fechaReg: '', tesis: Number(row.no_tesis) || 0
       }));
       paintBdTotals();
       return;
@@ -173,8 +328,8 @@ function cargoConstancia(fungio, sexo){
   return fem ? 'REVISORA' : 'REVISOR';
 }
 let ultimaCartaOpts = null;
-function htmlCartaConstancia(opts){
-  ultimaCartaOpts = opts;
+let ultimaCartasLista = null;
+function articuloCartaHtml(opts){
   const tipo = opts.tipo || '3.3.1';
   const ref = REF_CONST[tipo] || REF_CONST['3.3.1'];
   const fe = opts.fecha || today();
@@ -191,7 +346,7 @@ function htmlCartaConstancia(opts){
   const col2 = es332 ? 'NIVEL' : 'GRADO Y PROGRAMA EDUCATIVO';
   const col3 = es332 ? 'TÍTULO DE LA TESIS' : 'TÍTULO DE TESIS';
   const emp = opts.empleado || '—';
-  return `<div id="constancia-print"><article class="carta">
+  return `<article class="carta">
     <div class="carta-head">
       <img class="carta-logo" src="${assetUrl('/img/logo-uach.svg')}" alt="Universidad Autónoma de Chihuahua">
       <img class="carta-logo carta-logo-fca" src="${assetUrl('/img/logo-fca.jpg')}" alt="Facultad de Contaduría y Administración">
@@ -221,7 +376,12 @@ function htmlCartaConstancia(opts){
       <p><b>ATENTAMENTE</b><br>&ldquo;LUCHAR PARA LOGRAR, LOGRAR PARA DAR&rdquo;</p>
       <p class="carta-firma">M.A.R.H. ERIKA NANCY RODRÍGUEZ QUINTANA<br>SECRETARIA DE INVESTIGACIÓN Y POSGRADO</p>
     </div>
-  </article></div>
+  </article>`;
+}
+function htmlCartaConstancia(opts){
+  ultimaCartaOpts = opts;
+  ultimaCartasLista = [opts];
+  return `<div id="constancia-print">${articuloCartaHtml(opts)}</div>
   <div class="carta-acciones">
     <button type="button" class="btn" id="c-imprimir">Imprimir / PDF</button>
     <button type="button" class="btn ghost" id="c-word">Descargar Word</button>
@@ -292,23 +452,7 @@ function bajarWord(html, nombre){
   setTimeout(() => URL.revokeObjectURL(a.href), 1500);
   toast('Se descargó el Word. Ábrelo para editarlo.');
 }
-async function descargarCartaWord(nombre){
-  const o = ultimaCartaOpts;
-  if (!o){
-    toast('Genera el documento primero.');
-    return;
-  }
-  if (String(o.kind||'').startsWith('oficio-')) {
-    return descargarOficioWord(nombre);
-  }
-  let uachPng, fcaPng;
-  try {
-    uachPng = await imgToPngDataUrl(assetUrl('/img/logo-uach.svg'), 92, 92);
-    fcaPng = await imgToPngDataUrl(assetUrl('/img/logo-fca.jpg'), 80, 106);
-  } catch (err) {
-    toast('No se pudieron incrustar los logos: ' + err.message);
-    return;
-  }
+function wordCartaBody(o, uachPng, fcaPng){
   const tipo = o.tipo || '3.3.1';
   const ref = REF_CONST[tipo] || REF_CONST['3.3.1'];
   const fe = o.fecha || today();
@@ -327,86 +471,16 @@ async function descargarCartaWord(nombre){
   const col2 = es332 ? 'NIVEL' : 'GRADO Y PROGRAMA EDUCATIVO';
   const col3 = es332 ? 'TÍTULO DE LA TESIS' : 'TÍTULO DE TESIS';
   const emp = o.empleado || '—';
-  const html = `<html xmlns:o="urn:schemas-microsoft-com:office:office" xmlns:w="urn:schemas-microsoft-com:office:word" xmlns="http://www.w3.org/TR/REC-html40">
-<head>
-<meta http-equiv="Content-Type" content="text/html; charset=utf-8">
-<title>${esc(nombre || 'Constancia')}</title>
-<!--[if gte mso 9]><xml>
-<w:WordDocument>
-  <w:View>Print</w:View>
-  <w:Zoom>100</w:Zoom>
-  <w:DoNotOptimizeForBrowser/>
-</w:WordDocument>
-</xml><![endif]-->
-<style>
-@page Section1 {
-  size: 21.59cm 27.94cm;
-  margin: 1.7cm 2cm 1.8cm 2cm;
-  mso-header-margin: 0;
-  mso-footer-margin: 0;
-  mso-page-orientation: portrait;
-}
-div.Section1 { page: Section1; }
-body, table, td, p, span, div {
-  font-family: Arial, Helvetica, sans-serif;
-  font-size: 11.5pt;
-  color: #111111;
-}
-p.just {
-  margin: 0 0 12pt 0;
-  text-align: justify;
-  line-height: 145%;
-}
-p.dest {
-  margin: 0 0 14pt 0;
-  text-align: left;
-  font-weight: bold;
-  line-height: 145%;
-}
-p.ref {
-  margin: 0;
-  text-align: right;
-  line-height: 145%;
-}
-p.cierre {
-  margin: 0;
-  text-align: center;
-  line-height: 150%;
-}
-table.logos { width: 100%; border: none; border-collapse: collapse; margin: 0 0 8pt 0; }
-table.logos td { border: none; padding: 0; vertical-align: top; }
-table.datos {
-  width: 100%;
-  border-collapse: collapse;
-  margin: 14pt 0 0 0;
-}
-table.datos th, table.datos td {
-  border: 1px solid #111111;
-  padding: 8pt 7pt;
-  text-align: center;
-  vertical-align: middle;
-  font-size: 11pt;
-  line-height: 135%;
-}
-table.datos th {
-  font-size: 9.5pt;
-  text-transform: uppercase;
-  font-weight: bold;
-}
-</style>
-</head>
-<body>
-<div class="Section1">
-<table class="logos" cellpadding="0" cellspacing="0">
+  return `<table class="logos" cellpadding="0" cellspacing="0" width="100%">
   <tr>
-    <td width="50%" align="left">${wordImg(uachPng, 92, 92)}</td>
-    <td width="50%" align="right">${wordImg(fcaPng, 80, 106)}</td>
+    <td width="50%" style="width:50%;" align="left">${wordImg(uachPng, 68, 68)}</td>
+    <td width="50%" style="width:50%;" align="right">${wordImg(fcaPng, 58, 76)}</td>
   </tr>
 </table>
-<table class="logos" cellpadding="0" cellspacing="0" style="margin-bottom:14pt;">
+<table class="logos" cellpadding="0" cellspacing="0" width="100%" style="margin-bottom:8pt;">
   <tr>
-    <td width="38%">&nbsp;</td>
-    <td width="62%" align="right">
+    <td width="36%" style="width:36%;">&nbsp;</td>
+    <td width="64%" style="width:64%;" align="right">
       <p class="ref"><b>REFERENCIA:</b><br/>
       <b>${ref}</b><br/>
       ${folioBloque}
@@ -419,32 +493,139 @@ table.datos th {
 REPRESENTANTE INSTITUCIONAL ANTE EL PRODEP<br/>
 PRESENTE.-</p>
 <p class="just">La que suscribe <b>SECRETARIA DE INVESTIGACIÓN Y POSGRADO</b> de la <b>FACULTAD DE CONTADURÍA Y ADMINISTRACIÓN</b> de la Universidad Autónoma de Chihuahua hace <b>CONSTAR</b> que ${art} <b>${esc(o.docente)}</b>, con número de empleado ${esc(emp)} participó como <b>${cargo}</b> de la siguiente Tesis, el cual es requisito de titulación.</p>
-<table class="datos" cellspacing="0" cellpadding="8">
+<table class="datos" cellspacing="0" cellpadding="4" width="100%">
   <tr>
-    <th width="26%">NOMBRE DEL ALUMNO</th>
-    <th width="20%">${col2}</th>
-    <th width="32%">${col3}</th>
-    <th width="22%">FECHA DE CONCLUSIÓN</th>
+    <th width="26%" style="width:26%;">NOMBRE DEL ALUMNO</th>
+    <th width="20%" style="width:20%;">${col2}</th>
+    <th width="32%" style="width:32%;">${col3}</th>
+    <th width="22%" style="width:22%;">FECHA DE CONCLUSIÓN</th>
   </tr>
   <tr>
-    <td width="26%" align="left">${esc(o.alumno)}</td>
-    <td width="20%">${esc(o.grado) || '—'}</td>
-    <td width="32%">${esc(o.titulo)}</td>
-    <td width="22%" nowrap="nowrap" style="padding:10pt 8pt;">${esc(o.fechaConcl) || '—'}</td>
+    <td class="wrap" width="26%" style="width:26%;" align="left">${esc(o.alumno)}</td>
+    <td width="20%" style="width:20%;">${esc(o.grado) || '—'}</td>
+    <td class="wrap" width="32%" style="width:32%;">${esc(o.titulo)}</td>
+    <td width="22%" style="width:22%;">${esc(o.fechaConcl) || '—'}</td>
   </tr>
 </table>
-<p class="cierre" style="margin-top:42pt;"><b>ATENTAMENTE</b><br/>
+<p class="cierre" style="margin-top:18pt;"><b>ATENTAMENTE</b><br/>
 &ldquo;LUCHAR PARA LOGRAR, LOGRAR PARA DAR&rdquo;</p>
-<p class="cierre" style="margin-top:40pt;"><b>M.A.R.H. ERIKA NANCY RODRÍGUEZ QUINTANA</b><br/>
-SECRETARIA DE INVESTIGACIÓN Y POSGRADO</p>
-</div>
+<p class="cierre" style="margin-top:22pt;"><b>M.A.R.H. ERIKA NANCY RODRÍGUEZ QUINTANA</b><br/>
+SECRETARIA DE INVESTIGACIÓN Y POSGRADO</p>`;
+}
+async function descargarCartaWord(nombre){
+  const lista = (ultimaCartasLista && ultimaCartasLista.length)
+    ? ultimaCartasLista
+    : (ultimaCartaOpts ? [ultimaCartaOpts] : []);
+  const o0 = lista[0];
+  if (!o0){
+    toast('Genera el documento primero.');
+    return;
+  }
+  if (String(o0.kind||'').startsWith('oficio-')) {
+    return descargarOficioWord(nombre);
+  }
+  let uachPng, fcaPng;
+  try {
+    uachPng = await imgToPngDataUrl(assetUrl('/img/logo-uach.svg'), 68, 68);
+    fcaPng = await imgToPngDataUrl(assetUrl('/img/logo-fca.jpg'), 58, 76);
+  } catch (err) {
+    toast('No se pudieron incrustar los logos: ' + err.message);
+    return;
+  }
+  const inner = lista.map((o,i) => {
+    const br = i ? `<br clear="all" style="page-break-before:always;">` : '';
+    return `${br}<div class="Section1">${wordCartaBody(o, uachPng, fcaPng)}</div>`;
+  }).join('');
+  const html = `<html xmlns:o="urn:schemas-microsoft-com:office:office" xmlns:w="urn:schemas-microsoft-com:office:word" xmlns="http://www.w3.org/TR/REC-html40">
+<head>
+<meta http-equiv="Content-Type" content="text/html; charset=utf-8">
+<title>${esc(nombre || 'Constancia')}</title>
+<!--[if gte mso 9]><xml>
+<w:WordDocument>
+  <w:View>Print</w:View>
+  <w:Zoom>100</w:Zoom>
+  <w:DoNotOptimizeForBrowser/>
+</w:WordDocument>
+</xml><![endif]-->
+<style>
+@page { size: 8.5in 11in; margin: 2cm; mso-page-orientation: portrait; }
+@page Section1 {
+  size: 8.5in 11in;
+  margin: 2cm 2cm 2cm 2cm;
+  mso-header-margin: 0;
+  mso-footer-margin: 0;
+  mso-page-orientation: portrait;
+  mso-paper-source: 0;
+}
+div.Section1 { page: Section1; width: 100%; max-width: 100%; }
+body { margin: 0; }
+body, table, td, p, span, div {
+  font-family: Arial, Helvetica, sans-serif;
+  font-size: 11pt;
+  color: #111111;
+}
+p.just {
+  margin: 0 0 8pt 0;
+  text-align: justify;
+  line-height: 130%;
+}
+p.dest {
+  margin: 0 0 8pt 0;
+  text-align: left;
+  font-weight: bold;
+  line-height: 130%;
+}
+p.ref {
+  margin: 0;
+  text-align: right;
+  line-height: 130%;
+  font-size: 11pt;
+}
+p.cierre {
+  margin: 0;
+  text-align: center;
+  line-height: 135%;
+  font-size: 11pt;
+}
+table.logos { width: 100%; max-width: 100%; border: none; border-collapse: collapse; margin: 0 0 4pt 0; table-layout: fixed; }
+table.logos td { border: none; padding: 0; vertical-align: top; }
+table.datos {
+  width: 100%;
+  max-width: 100%;
+  border-collapse: collapse;
+  margin: 8pt 0 0 0;
+  table-layout: fixed;
+}
+table.datos th, table.datos td {
+  border: 1px solid #111111;
+  padding: 4pt 5pt;
+  text-align: center;
+  vertical-align: middle;
+  font-size: 11pt;
+  line-height: 125%;
+  word-wrap: break-word;
+  overflow-wrap: break-word;
+  word-break: break-word;
+  white-space: normal;
+}
+table.datos th {
+  font-size: 9pt;
+  text-transform: uppercase;
+  font-weight: bold;
+}
+td.wrap { text-align: left; }
+</style>
+</head>
+<body>
+${inner}
 </body>
 </html>`;
   bajarWord(html, nombre);
 }
-function bindImprimirCarta(nombreArchivo){
-  const imp = document.getElementById('c-imprimir');
-  const word = document.getElementById('c-word');
+function bindImprimirCarta(nombreArchivo, root){
+  const scope = root || document;
+  const imp = scope.querySelector('#c-imprimir');
+  const word = scope.querySelector('#c-word');
   if (imp) imp.addEventListener('click', imprimirCarta);
   if (word) word.addEventListener('click', ()=>descargarCartaWord(nombreArchivo || 'Constancia'));
 }
@@ -1037,19 +1218,42 @@ function consecutivos(){ const m={}, c={};
 function pad4(n){ return String(n).padStart(4,'0'); }
 function flatRows(){ const rows=[]; expedientes.forEach((e,ei)=>e.docs.forEach((d,di)=>rows.push({e,ei,d,di}))); return rows.sort((a,b)=>a.d.folio-b.d.folio); }
 
-document.body.classList.add('role-admin');
-document.getElementById('role-admin').addEventListener('click', ()=>setRole('admin'));
-document.getElementById('role-usuario').addEventListener('click', ()=>setRole('usuario'));
-function setRole(role, silent){
-  if (authRol !== 'admin') role = 'usuario';
-  document.body.classList.remove('role-admin','role-usuario');
+function stripAdminMarkup(){
+  if (isAdminUi() || adminMarkupStripped) return;
+  adminMarkupStripped = true;
+  document.querySelectorAll('.admin-only').forEach(el => el.remove());
+}
+function applySessionRole(){
+  const role = demoMode ? 'consulta' : currentRole();
+  document.body.classList.remove('role-admin','role-usuario','role-consulta','role-invitado');
   document.body.classList.add('role-'+role);
-  document.getElementById('role-admin').classList.toggle('on', role==='admin');
-  document.getElementById('role-usuario').classList.toggle('on', role==='usuario');
-  if (!silent) toast(role==='admin' ? 'Modo administrador — edición completa habilitada' : 'Modo usuario — solo lectura, sin permisos de edición');
+  const who = document.getElementById('session-who');
+  const btnSalir = document.getElementById('btn-salir');
+  const btnLogin = document.getElementById('btn-ir-login');
+  const banner = document.getElementById('demo-banner');
+  if (demoMode) {
+    document.body.classList.add('role-invitado');
+    if (who) who.textContent = 'Demostración · datos ficticios';
+    if (btnSalir) btnSalir.hidden = true;
+    if (btnLogin) btnLogin.hidden = false;
+    if (banner) banner.hidden = false;
+  } else {
+    if (who && sessionUser) who.textContent = sessionUser.nombre + ' · ' + (sessionUser.rol === 'admin' ? 'Administrador' : 'Consulta');
+    if (btnSalir) btnSalir.hidden = false;
+    if (btnLogin) btnLogin.hidden = true;
+    if (banner) banner.hidden = true;
+    if (role === 'consulta') stripAdminMarkup();
+  }
+}
+function setRole(role, silent){
+  applySessionRole();
+  if (!silent) toast(role==='admin' ? 'Sesión de administrador' : 'Sesión de consulta — sin edición');
 }
 
 function goTab(name){
+  if ((!isAdminUi() || demoMode) && (name==='registro' || name==='usuarios')) name = 'inicio';
+  const dest = document.getElementById('sec-'+name);
+  if (!dest) name = 'inicio';
   document.querySelectorAll('.tab').forEach(b=>b.classList.toggle('active', b.dataset.tab===name));
   document.querySelectorAll('.section').forEach(s=>s.classList.remove('active'));
   document.getElementById('sec-'+name).classList.add('active');
@@ -1062,6 +1266,7 @@ function goTab(name){
   if(name==='asignacion') renderAsignacion();
   if(name==='historial') renderHistorial();
   if(name==='registro') proponerFolio();
+  if(name==='usuarios') renderUsuarios();
 }
 document.querySelectorAll('.tab').forEach(b=>b.addEventListener('click', ()=>goTab(b.dataset.tab)));
 document.getElementById('brand-home').addEventListener('click', ()=>goTab('inicio'));
@@ -1281,8 +1486,8 @@ function paintAlumnos(){
   document.getElementById('a-mas').hidden = aState.rows.length >= aState.total;
   document.getElementById('a-tbody').innerHTML = aState.rows.length ? aState.rows.map(a=>`
     <tr>
-      <td class="col-accion admin-only"><button type="button" class="btn small edit-btn a-ed" data-id="${a.id}">Editar</button>
-        <button type="button" class="btn ghost small del-alu" data-id="${a.id}">Quitar</button></td>
+      ${isAdminUi()?`<td class="col-accion"><button type="button" class="btn small edit-btn a-ed" data-id="${a.id}">Editar</button>
+        <button type="button" class="btn ghost small del-alu" data-id="${a.id}">Quitar</button></td>`:''}
       <td>${esc(a.nombre)}</td><td>${esc(a.matricula)||'—'}</td><td>${esc(a.sexo)||'—'}</td>
       <td>${esc(a.programa_habitual)||'—'}</td><td>${isoDate(a.fecha_registro)||'—'}</td>
       <td>${a.tesis||0}</td>
@@ -1320,7 +1525,7 @@ async function renderAlumnos(reset){
   document.getElementById('a-count').textContent = alumnos.length;
   document.getElementById('a-tbody').innerHTML = alumnos.map((a,i)=>`
     <tr class="${a._new?'flash':''}">
-      <td class="col-accion admin-only"><button type="button" class="btn ghost small del-alu" data-i="${i}">Quitar</button></td>
+      ${isAdminUi()?`<td class="col-accion"><button type="button" class="btn ghost small del-alu" data-i="${i}">Quitar</button></td>`:''}
       <td>${a.nombre}</td><td>${a.matricula||'—'}</td><td>${a.sexo||'—'}</td><td>${a.tipo||'—'}</td>
       <td>${a.fechaReg||'—'}</td><td>${tesisCountAlumno(a.nombre)}</td>
     </tr>`).join('');
@@ -1399,7 +1604,7 @@ function paintDocentes(){
   mas.hidden = dState.rows.length >= dState.total;
   document.getElementById('d-tbody').innerHTML = dState.rows.length ? dState.rows.map(d=>`
     <tr>
-      <td class="col-accion admin-only">${d.id ? `<button type="button" class="btn small edit-btn d-ed" data-id="${d.id}">Editar</button>` : ''}</td>
+      ${isAdminUi()?`<td class="col-accion">${d.id ? `<button type="button" class="btn small edit-btn d-ed" data-id="${d.id}">Editar</button>` : ''}</td>`:''}
       <td>${d.no_num||'—'}</td>
       <td>${d.id ? `<a class="numlink d-open" data-id="${d.id}">${esc(d.nombre)}</a>` : esc(d.nombre)}</td>
       <td>${esc(d.num_empleado)||'—'}</td>
@@ -1625,7 +1830,7 @@ function paintBdTable(){
   paintBdSortHeaders();
   document.getElementById('bd-tbody').innerHTML = rows.length ? rows.map(row=>`
     <tr>
-      <td class="col-accion admin-only"><button type="button" class="btn small edit-btn bd-ed" data-id="${row.id}">Editar</button></td>
+      ${isAdminUi()?`<td class="col-accion"><button type="button" class="btn small edit-btn bd-ed" data-id="${row.id}">Editar</button></td>`:''}
       <td>${esc(row.no)||'—'}</td>
       <td>${esc(row.folio)||'—'}</td>
       <td class="alumno-cell">${esc(alumnoTxt(row.alumno))}</td>
@@ -1645,7 +1850,7 @@ function paintBdTable(){
       <td>${esc(row.programa)||'—'}</td>
       <td>${esc(row.no_empleado)||'—'}</td>
       <td>${esc(row.observaciones)||'—'}</td>
-      <td>${esc(row.pdf)||'—'}</td>
+      <td>${archivosCellHtml(row)}</td>
       <td>${esc(row.cd)||'—'}</td>
     </tr>`).join('') : `<tr><td colspan="22" style="color:var(--ink-soft);">No hay registros en este rango</td></tr>`;
   document.querySelectorAll('.bd-ed').forEach(a=>a.addEventListener('click', ()=>{
@@ -1678,16 +1883,47 @@ function fillBdForm(row){
   set('bd-f-archivo', row && row.archivo);
   set('bd-f-digital', row && row.digital);
   set('bd-f-programa', row && row.programa);
-  set('bd-f-pdf', row && row.pdf);
   set('bd-f-cd', row && row.cd);
   set('bd-f-obs', row && row.observaciones);
   document.getElementById('bd-form-title').textContent = row ? 'Editar registro' : 'Editar registro';
   document.getElementById('bd-guardar').textContent = row ? 'Guardar cambios' : 'Guardar cambios';
   paintDocentesDatalist();
+  renderBdArchivosLista(row);
   if (row) {
     toast('Editando registro — corrige y guarda');
     document.getElementById('bd-form-title').scrollIntoView({ behavior:'smooth', block:'nearest' });
   }
+}
+function renderBdArchivosLista(row){
+  const box = document.getElementById('bd-archivos-lista');
+  const input = document.getElementById('bd-f-archivos');
+  if (!box) return;
+  if (!row || !row.id) {
+    box.innerHTML = '<p class="lede" style="margin:0;">Elige un registro con Editar para administrar archivos.</p>';
+    if (input) input.value = '';
+    return;
+  }
+  const list = row.archivos || [];
+  if (!list.length) {
+    box.innerHTML = '<p class="lede" style="margin:0;">Sin archivos.</p>';
+    return;
+  }
+  box.innerHTML = list.map(a=>`<div class="bd-archivos-item">
+    ${a.disponible===false ? `<span>${esc(a.nombre_original)}</span>` : `<a class="archivo-dl" href="${assetUrl('/descargar_archivo.php?id='+encodeURIComponent(a.id))}" download="${esc(a.nombre_original)}">${esc(a.nombre_original)}</a>`}
+    ${isAdminUi()?`<button type="button" class="btn ghost small bd-arch-del" data-id="${a.id}">Eliminar</button>`:''}
+  </div>`).join('');
+  box.querySelectorAll('.bd-arch-del').forEach(btn=>btn.addEventListener('click', async ()=>{
+    if (!confirm('¿Eliminar el archivo “'+(list.find(x=>String(x.id)===btn.dataset.id)||{}).nombre_original+'”?')) return;
+    try {
+      await apiSend('/api/archivos/'+btn.dataset.id, 'DELETE');
+      row.archivos = (row.archivos || []).filter(x=>String(x.id)!==btn.dataset.id);
+      const enTabla = bdState.rows.find(r=>r.id===row.id);
+      if (enTabla) enTabla.archivos = row.archivos;
+      renderBdArchivosLista(row);
+      paintBdTable();
+      toast('Archivo eliminado');
+    } catch (err) { toast(err.message); }
+  }));
 }
 async function editarFolioBd(id){
   const row = bdState.rows.find(r=>r.id===id);
@@ -1743,6 +1979,27 @@ async function renderBD(){
   await bdLoad(true);
 }
 document.getElementById('bd-cancelar').addEventListener('click', ()=>fillBdForm(null));
+document.getElementById('bd-f-archivos-subir').addEventListener('click', async ()=>{
+  const id = document.getElementById('bd-f-id').value;
+  if (!id){ toast('Elige un registro con Editar.'); return; }
+  const input = document.getElementById('bd-f-archivos');
+  const files = input && input.files;
+  if (!files || !files.length){ toast('Elige uno o más archivos.'); return; }
+  const fd = new FormData();
+  for (const f of files) fd.append('archivos[]', f);
+  try {
+    const data = await apiUpload('/api/bd/'+id+'/archivos', fd);
+    input.value = '';
+    const row = bdState.rows.find(r=>String(r.id)===String(id));
+    if (row) {
+      row.archivos = (row.archivos || []).concat(data.archivos || []);
+      renderBdArchivosLista(row);
+    }
+    paintBdTable();
+    toast((data.archivos||[]).length ? 'Archivos subidos' : 'No se subió ningún archivo');
+    if (data.errores && data.errores.length) toast(data.errores.join(' '));
+  } catch (err) { toast(err.message); }
+});
 document.getElementById('bd-guardar').addEventListener('click', async ()=>{
   const id = document.getElementById('bd-f-id').value;
   if (!id){ toast('Elige un registro con Editar.'); return; }
@@ -1764,7 +2021,6 @@ document.getElementById('bd-guardar').addEventListener('click', async ()=>{
     archivo: document.getElementById('bd-f-archivo').value,
     digital: document.getElementById('bd-f-digital').value,
     programa: document.getElementById('bd-f-programa').value.trim(),
-    pdf: document.getElementById('bd-f-pdf').value.trim(),
     cd: document.getElementById('bd-f-cd').value.trim(),
     observaciones: document.getElementById('bd-f-obs').value.trim()
   };
@@ -1925,36 +2181,29 @@ function renderConstanciaPreview(id){
   const {e,d} = found, docente = getDocente(d.nombre), noTesis = expedientes.indexOf(e)+1;
   box.innerHTML = `
     <div class="row2"><div class="field"><label>No. de Tesis</label><input value="${noTesis}" disabled></div><div class="field"><label>Folio</label><input id="c-folio-manual" inputmode="numeric" placeholder="Escríbelo" value="${d.folio||''}"></div></div>
-    <div class="row2"><div class="field"><label>Alumno</label><input value="${e.alumno}" disabled></div>
+    <div class="row2">
       <div class="field"><label>Grado del alumno</label><div class="lockrow">
-        <input id="c-grado-input" value="${e.grado}" disabled><span class="synctag locked" id="c-lock-tag">🔒 protegido</span>
-        <a class="editlink admin-only" id="c-grado-edit">Editar</a></div></div></div>
-    <div class="row2"><div class="field"><label>Docente</label><input value="${d.nombre}" disabled></div><div class="field"><label>Fungió</label><input value="${d.fungio}" disabled></div></div>
+        <input id="c-grado-input" value="${e.grado}">
+        <span class="synctag">Solo esta carta; no cambia la base</span>
+      </div></div></div>
+    <div class="row2"><div class="field"><label>Alumno (puedes ajustar el nombre en la carta)</label><textarea id="c-alumno-manual">${esc(nombresAlumnoCarta(e.alumno))}</textarea></div>
+      <div class="field"><label>Docente</label><input value="${d.nombre}" disabled></div></div>
+    <div class="row2"><div class="field"><label>Fungió</label><input value="${d.fungio}" disabled></div></div>
     <div class="row2">
       <div class="field"><label>No. Empleado del docente</label><div class="lockrow"><input value="${docente?docente.empleado:'— no encontrado —'}" disabled><span class="synctag">🔄 tomado de Docentes</span></div></div>
       <div class="field"><label>Grado académico del docente</label><div class="lockrow"><input value="${docente?docente.grado:'—'}" disabled><span class="synctag">🔄 tomado de Docentes</span></div></div>
     </div>
     <div class="note sage">El No. Empleado y el Grado del docente se leen en vivo desde Docentes. Corrige el dato allá y esta constancia se actualiza sola.</div>
     <div class="row2" style="margin-top:14px;"><div class="field"><label>Dirigida a (captura manual)</label><input id="c-dest" placeholder="Ej. Dr. Nombre Apellido, Director de RH"></div><div class="field"><label>Fecha de emisión</label><input id="c-fecha" type="date" value="${today()}"></div></div><button class="btn" id="c-generar">Generar constancia</button>`;
-  document.getElementById('c-grado-edit').addEventListener('click', ()=>{
-    const inp = document.getElementById('c-grado-input'); inp.disabled=false; inp.focus();
-    document.getElementById('c-lock-tag').textContent='✏️ editando'; document.getElementById('c-lock-tag').classList.remove('locked');
-    inp.addEventListener('change', async ()=>{
-      const prev = e.grado;
-      e.grado=inp.value; inp.disabled=true; document.getElementById('c-lock-tag').textContent='🔒 protegido'; document.getElementById('c-lock-tag').classList.add('locked');
-      if(e.id && sb){
-        const { error } = await sb.from('tesis').update({ grado: inp.value }).eq('id', e.id);
-        if(error){ e.grado = prev; inp.value = prev; toast(error.message); return; }
-      }
-      toast('Grado del alumno corregido y bloqueado de nuevo');
-    }, {once:true});
-  });
   document.getElementById('c-generar').addEventListener('click', async ()=>{
     const fe=document.getElementById('c-fecha').value||today();
     const escrito=document.getElementById('c-folio-manual').value.trim();
     const tipo = tipoConstanciaDe(puntoDe(found));
     document.getElementById('c-tipo').value = tipo;
-    const ok = await saveEmitido({fecha:fe,tipo:'Constancia '+REF_CONST[tipo],dest:'LAG. LUIS FERNANDO RUIZ ROCHA',docente:d.nombre,detalle:e.alumno+' — '+tipo});
+    const gradoCarta = (document.getElementById('c-grado-input') && document.getElementById('c-grado-input').value.trim()) || e.grado;
+    const alumnoCarta = (document.getElementById('c-alumno-manual') && document.getElementById('c-alumno-manual').value.trim()) || nombresAlumnoCarta(e.alumno);
+    const dest = (document.getElementById('c-dest') && document.getElementById('c-dest').value.trim()) || 'LAG. LUIS FERNANDO RUIZ ROCHA';
+    const ok = await saveEmitido({fecha:fe,tipo:'Constancia '+REF_CONST[tipo],dest,docente:d.nombre,detalle:alumnoCarta+' — '+tipo});
     if(!ok && !mysqlOk) return;
     letterBox.innerHTML = htmlCartaConstancia({
       tipo, folio: escrito, fecha: fe,
@@ -1962,8 +2211,8 @@ function renderConstanciaPreview(id){
       empleado: docente ? docente.empleado : '—',
       sexo: docente && docente.sexo,
       fungio: d.fungio,
-      alumno: nombresAlumnoCarta(e.alumno),
-      grado: e.grado, titulo: e.titulo, fechaConcl: mesAnioCap(e.fecha)
+      alumno: alumnoCarta,
+      grado: gradoCarta, titulo: e.titulo, fechaConcl: mesAnioCap(e.fecha)
     });
     bindImprimirCarta('Constancia');
   });
@@ -2019,15 +2268,16 @@ function paintConstanciaTesis(t){
       <div class="field"><label>Docente (para quien se emite)</label><select id="c-doc-sel">${docOpts}</select></div>
       <div class="field"><label>Fungió</label><input id="c-fungio-view" disabled></div>
     </div>
-    <div class="row2"><div class="field"><label>Alumno(s)</label><textarea disabled>${esc(nombresAlumnoCarta(t.alumno))}</textarea></div>
+    <div class="row2"><div class="field"><label>Alumno(s) en la carta (puedes ajustar el nombre)</label><textarea id="c-alumno-manual">${esc(nombresAlumnoCarta(t.alumno))}</textarea></div>
       <div class="field"><label>Título</label><textarea disabled>${esc(t.titulo_tesis)}</textarea></div></div>
     <div class="row4">
-      <div class="field"><label>Grado</label><input value="${esc(t.grado)||'—'}" disabled></div>
+      <div class="field"><label>Grado del alumno</label><input id="c-grado-input" value="${esc(t.grado)||''}"></div>
       <div class="field"><label>Fecha de conclusión</label><input value="${esc(mesAnioCap(t.fecha_elaboracion))}" disabled></div>
       <div class="field"><label>Programa</label><input value="${esc(t.programa)||'—'}" disabled></div>
       <div class="field"><label>Punto</label><input value="${esc(t.punto)||'—'}" disabled></div>
     </div>
-    <p class="note sage">El tipo de constancia (3.3.1 dirigió / 3.3.2 revisó / 3.3.3 tesina) cambia el encabezado y las columnas de la tabla. Elige el docente y pulsa Generar.</p>
+    <p class="note sage">El grado y el nombre del alumno en esta pantalla solo se usan para generar la carta. No se guardan en la base de datos.</p>
+    <div class="row2" style="margin-top:14px;"><div class="field"><label>Dirigida a (captura manual)</label><input id="c-dest" placeholder="Ej. Dr. Nombre Apellido, Director de RH"></div><div></div></div>
     <button class="btn" id="c-generar" style="margin-top:14px;">Generar constancia</button>`;
   const syncFungio = ()=>{
     const d = docs[+document.getElementById('c-doc-sel').value];
@@ -2046,13 +2296,16 @@ async function generarConstanciaDocente(t, doc){
   const extra = doc.docente_id ? getDocente(doc.nombre) : getDocente(doc.nombre);
   const sexo = doc.sexo || (extra && extra.sexo) || '';
   const empleado = doc.num_empleado || (extra && extra.empleado) || '—';
-  const ok = await saveEmitido({ fecha:fe, tipo:'Constancia '+REF_CONST[tipo], dest:'LAG. LUIS FERNANDO RUIZ ROCHA', docente:doc.nombre, detalle:nombresAlumnoCarta(t.alumno)+' — '+tipo });
+  const dest = (document.getElementById('c-dest') && document.getElementById('c-dest').value.trim()) || 'LAG. LUIS FERNANDO RUIZ ROCHA';
+  const alumnoCarta = (document.getElementById('c-alumno-manual') && document.getElementById('c-alumno-manual').value.trim()) || nombresAlumnoCarta(t.alumno);
+  const gradoCarta = (document.getElementById('c-grado-input') && document.getElementById('c-grado-input').value.trim()) || t.grado;
+  const ok = await saveEmitido({ fecha:fe, tipo:'Constancia '+REF_CONST[tipo], dest, docente:doc.nombre, detalle:alumnoCarta+' — '+tipo });
   if (!ok && mysqlOk===false) return;
   document.getElementById('c-letterwrap').innerHTML = htmlCartaConstancia({
     tipo, folio, fecha: fe,
     docente: doc.nombre, empleado, sexo, fungio: doc.fungio,
-    alumno: nombresAlumnoCarta(t.alumno),
-    grado: t.grado, titulo: t.titulo_tesis, fechaConcl: mesAnioCap(t.fecha_elaboracion)
+    alumno: alumnoCarta,
+    grado: gradoCarta, titulo: t.titulo_tesis, fechaConcl: mesAnioCap(t.fecha_elaboracion)
   });
   bindImprimirCarta('Constancia-'+(t.folio||tipo));
 }
@@ -2088,46 +2341,270 @@ function renderConstModo(){
   ['c-card-ind','c-letterwrap'].forEach(id=>document.getElementById(id).style.display=ind?'':'none');
   ['c-card-var','cc-letter'].forEach(id=>document.getElementById(id).style.display=ind?'none':'');
 }
-function renderConcentrado(){
-  sortByNombre(docentes);
-  const sel=document.getElementById('cc-doc'), cur=sel.value;
-  sel.innerHTML=docentes.map(d=>`<option ${d.nombre===cur?'selected':''}>${d.nombre}</option>`).join('');
-  const cf=document.getElementById('cc-fecha'); if(!cf.value) cf.value=today();
-  document.getElementById('cc-generar').onclick=genConcentrado;
+function ccTiposElegidos(){
+  return ['cc-t-331','cc-t-332','cc-t-333']
+    .map(id => document.getElementById(id))
+    .filter(el => el && el.checked)
+    .map(el => el.value);
 }
-async function genConcentrado(){
-  const nombre=document.getElementById('cc-doc').value, cargo=document.getElementById('cc-cargo').value, grado=document.getElementById('cc-grado').value;
-  const desde=document.getElementById('cc-desde').value, hasta=document.getElementById('cc-hasta').value;
-  const dest=(document.getElementById('cc-dest').value.trim()||'A QUIEN CORRESPONDA'), fe=document.getElementById('cc-fecha').value||today();
-  const d=getDocente(nombre), cons=consecutivos(), box=document.getElementById('cc-letter');
-  if (mysqlOk) {
-    try {
-      const data = await apiGet('/api/bd?page=1&limit=500&q='+encodeURIComponent(nombre));
-      const rows=(data.rows||[]).filter(r=>r.docente===nombre && (cargo==='ALL'||cargoKey(r.fungio||'')===cargo) && (grado==='all'||r.grado===grado) && (!desde||isoDate(r.fecha_elaboracion).slice(0,7)>=desde) && (!hasta||isoDate(r.fecha_elaboracion).slice(0,7)<=hasta));
-      if(!rows.length){ box.innerHTML=''; toast('No hay tesis con esos filtros.'); return; }
-      await saveEmitido({fecha:fe,tipo:'Constancia concentrada',dest,docente:nombre,detalle:rows.length+' tesis'});
-      box.innerHTML=`<div class="letter"><div class="folio">Chihuahua, Chih., a ${fechaLarga(fe)}</div>
-        <p><b>${esc(dest)}</b><br>P R E S E N T E.-</p>
-        <p>Por medio de la presente se hace constar que <b>${esc(nombre)}</b> ha participado en <b>${rows.length}</b> trabajo(s) de tesis.</p>
-        <div class="tablewrap"><table><thead><tr><th>Fecha</th><th>Alumno</th><th>Grado</th><th>Título</th><th>Cargo</th></tr></thead>
-        <tbody>${rows.map(r=>`<tr><td>${esc(mesAnioTxt(r.fecha_elaboracion))}</td><td class="alumno-cell">${esc(alumnoTxt(r.alumno))}</td><td>${esc(r.grado)}</td><td>${esc(r.titulo_tesis)}</td><td>${esc(r.fungio)}</td></tr>`).join('')}</tbody></table></div>
-        <p style="margin-top:30px;"><b>ATENTAMENTE</b><br>&ldquo;LUCHAR PARA LOGRAR, LOGRAR PARA DAR&rdquo;</p></div>`;
-    } catch(err){ toast(err.message); }
+function syncCcTodas(){
+  const todas = document.getElementById('cc-t-todas');
+  const n = ccTiposElegidos().length;
+  if (todas) todas.checked = n === 3;
+}
+function slugArchivo(s){
+  return String(s||'')
+    .normalize('NFD').replace(/[\u0300-\u036f]/g,'')
+    .replace(/[^A-Za-z0-9]+/g,'_')
+    .replace(/^_+|_+$/g,'') || 'Docente';
+}
+function nombreConcentradoWord(etiqueta, tipos, plazo){
+  const t = tipos.slice().sort();
+  const tag = t.length === 3 ? 'Todas' : t.join('-');
+  const p = plazo ? '_' + slugArchivo(plazo) : '';
+  return 'Concentrado_' + slugArchivo(etiqueta) + '_' + tag + p;
+}
+let ccSel = { rol:'docente', id:null, nombre:'' };
+function ccHayPlazo(){
+  const anio = (document.getElementById('cc-anio') && document.getElementById('cc-anio').value.trim()) || '';
+  const desde = (document.getElementById('cc-desde') && document.getElementById('cc-desde').value) || '';
+  const hasta = (document.getElementById('cc-hasta') && document.getElementById('cc-hasta').value) || '';
+  return !!(/^\d{4}$/.test(anio) || desde || hasta);
+}
+function ccTiposParaConsulta(){
+  const tipos = ccTiposElegidos();
+  if (tipos.length) return tipos;
+  return ccHayPlazo() ? ['3.3.1','3.3.2','3.3.3'] : [];
+}
+function ccPlazoTxt(){
+  const anio = (document.getElementById('cc-anio') && document.getElementById('cc-anio').value.trim()) || '';
+  const desde = (document.getElementById('cc-desde') && document.getElementById('cc-desde').value) || '';
+  const hasta = (document.getElementById('cc-hasta') && document.getElementById('cc-hasta').value) || '';
+  if (desde || hasta) return (desde || 'inicio') + '_a_' + (hasta || 'hoy');
+  if (/^\d{4}$/.test(anio)) return anio;
+  return '';
+}
+function urlConcentrado(){
+  const tipos = ccTiposParaConsulta();
+  const anio = (document.getElementById('cc-anio') && document.getElementById('cc-anio').value.trim()) || '';
+  const desde = (document.getElementById('cc-desde') && document.getElementById('cc-desde').value) || '';
+  const hasta = (document.getElementById('cc-hasta') && document.getElementById('cc-hasta').value) || '';
+  const qs = new URLSearchParams({
+    persona: ccSel.rol || 'docente',
+    tipos: tipos.join(',')
+  });
+  if (ccSel.id) qs.set('id', String(ccSel.id));
+  if (ccSel.nombre) qs.set('nombre', ccSel.nombre);
+  if (/^\d{4}$/.test(anio)) qs.set('anio', anio);
+  if (desde) qs.set('desde', desde);
+  if (hasta) qs.set('hasta', hasta);
+  return '/api/constancias/concentrado?' + qs.toString();
+}
+function pintarCcSel(){
+  const box = document.getElementById('cc-sel');
+  if (!box) return;
+  const quien = ccSel.rol === 'alumno' ? 'Alumno' : 'Docente';
+  box.textContent = ccSel.nombre
+    ? `${quien} seleccionado: ${ccSel.nombre}`
+    : `Elige un ${quien.toLowerCase()} de las sugerencias para generar sus constancias.`;
+}
+function optsDesdeFilaConcentrado(r, fe){
+  return {
+    tipo: r.tipo,
+    folio: r.folio,
+    fecha: fe,
+    docente: r.docente,
+    empleado: r.empleado || '—',
+    sexo: r.sexo,
+    fungio: r.fungio,
+    alumno: nombresAlumnoCarta(r.alumno),
+    grado: r.grado,
+    titulo: r.titulo_tesis,
+    fechaConcl: mesAnioCap(r.fecha_elaboracion)
+  };
+}
+let ccPrevTimer = null;
+function renderCcPersonaRow(){
+  const row = document.getElementById('cc-personarow');
+  if (!row) return;
+  row.innerHTML = [['docente','Docente'],['alumno','Alumno']].map(([v,l])=>`<button type="button" class="filterbtn ${ccSel.rol===v?'sel':''}" data-v="${v}">${l}</button>`).join('');
+  row.querySelectorAll('.filterbtn').forEach(b=>b.addEventListener('click', ()=>{
+    if (ccSel.rol === b.dataset.v) return;
+    ccSel = { rol: b.dataset.v, id:null, nombre:'' };
+    const inp = document.getElementById('cc-q');
+    if (inp) inp.value = '';
+    const lab = document.getElementById('cc-q-label');
+    if (lab) lab.textContent = ccSel.rol === 'alumno' ? 'Buscar alumno' : 'Buscar docente';
+    renderCcPersonaRow();
+    pintarCcSel();
+    pintarPreviewConcentrado();
+  }));
+  const lab = document.getElementById('cc-q-label');
+  if (lab) lab.textContent = ccSel.rol === 'alumno' ? 'Buscar alumno' : 'Buscar docente';
+}
+function renderConcentrado(){
+  bindConcentradoUi();
+  renderCcPersonaRow();
+  pintarCcSel();
+  const cf = document.getElementById('cc-fecha');
+  if (cf && !cf.value) cf.value = today();
+}
+function bindConcentradoUi(){
+  const inp = document.getElementById('cc-q');
+  const sugg = document.getElementById('sugg-cc');
+  if (inp && !inp.dataset.bound) {
+    inp.dataset.bound = '1';
+    inp.addEventListener('input', ()=>{
+      ccSel.id = null;
+      ccSel.nombre = '';
+      pintarCcSel();
+      clearTimeout(ccPrevTimer);
+      ccPrevTimer = setTimeout(()=>pintarSugerenciasConcentrado(), 250);
+    });
+    inp.addEventListener('keydown', e=>{ if(e.key==='Enter'){ e.preventDefault(); elegirPrimeraSugerenciaConcentrado(); } });
+    inp.addEventListener('blur', ()=>setTimeout(()=>sugg && sugg.classList.remove('show'), 180));
+  }
+  const btn = document.getElementById('cc-buscar');
+  if (btn && !btn.dataset.bound) {
+    btn.dataset.bound = '1';
+    btn.addEventListener('click', ()=>elegirPrimeraSugerenciaConcentrado());
+  }
+  ['cc-anio','cc-desde','cc-hasta'].forEach(id => {
+    const el = document.getElementById(id);
+    if (el && !el.dataset.bound) {
+      el.dataset.bound = '1';
+      el.addEventListener('change', ()=>{
+        if (id === 'cc-anio' && /^\d{4}$/.test(el.value.trim())) {
+          const y = el.value.trim();
+          const d = document.getElementById('cc-desde');
+          const h = document.getElementById('cc-hasta');
+          if (d && !d.value) d.value = y + '-01-01';
+          if (h && !h.value) h.value = y + '-12-31';
+        }
+        pintarPreviewConcentrado();
+      });
+    }
+  });
+  ['cc-t-331','cc-t-332','cc-t-333'].forEach(id => {
+    const el = document.getElementById(id);
+    if (el && !el.dataset.bound) {
+      el.dataset.bound = '1';
+      el.addEventListener('change', ()=>{ syncCcTodas(); pintarPreviewConcentrado(); });
+    }
+  });
+  const todas = document.getElementById('cc-t-todas');
+  if (todas && !todas.dataset.bound) {
+    todas.dataset.bound = '1';
+    todas.addEventListener('change', ()=>{
+      const on = todas.checked;
+      ['cc-t-331','cc-t-332','cc-t-333'].forEach(id => { const e=document.getElementById(id); if(e) e.checked = on; });
+      pintarPreviewConcentrado();
+    });
+  }
+  const imp = document.getElementById('cc-imprimir');
+  const word = document.getElementById('cc-word');
+  if (imp && !imp.dataset.bound) {
+    imp.dataset.bound = '1';
+    imp.addEventListener('click', ()=>generarConcentrado('imprimir'));
+  }
+  if (word && !word.dataset.bound) {
+    word.dataset.bound = '1';
+    word.addEventListener('click', ()=>generarConcentrado('word'));
+  }
+}
+function elegirPersonaConcentrado(id, nombre){
+  ccSel.id = id || null;
+  ccSel.nombre = nombre || '';
+  const inp = document.getElementById('cc-q');
+  if (inp) inp.value = ccSel.nombre;
+  const sugg = document.getElementById('sugg-cc');
+  if (sugg) sugg.classList.remove('show');
+  pintarCcSel();
+  pintarPreviewConcentrado();
+}
+async function elegirPrimeraSugerenciaConcentrado(){
+  const sugg = document.getElementById('sugg-cc');
+  const first = sugg && sugg.querySelector('div[data-id], div[data-nombre]');
+  if (first) {
+    elegirPersonaConcentrado(first.dataset.id, first.dataset.nombre);
     return;
   }
-  const rows=flatRows().filter(r=>r.d.nombre===nombre&&(cargo==='ALL'||cargoKey(r.d.fungio)===cargo)&&(grado==='all'||r.e.grado===grado)&&(!desde||r.e.fecha.slice(0,7)>=desde)&&(!hasta||r.e.fecha.slice(0,7)<=hasta)).sort((a,b)=>a.e.fecha.localeCompare(b.e.fecha));
-  if(!rows.length){ box.innerHTML=''; toast('No hay tesis con esos filtros.'); return; }
-  const ok = await saveEmitido({fecha:fe,tipo:'Constancia concentrada',dest,docente:nombre,detalle:rows.length+' tesis — '+((!desde&&!hasta)?'todos los años':(desde||'inicio')+' a '+(hasta||'hoy'))});
-  if(!ok) return;
-  const nd=rows.filter(r=>isDir(r.d.fungio)).length, na=rows.length-nd;
-  const periodo=(!desde&&!hasta)?'todos los años registrados':(desde?'de '+mesTxt(desde):'desde el inicio')+(hasta?' a '+mesTxt(hasta):' a la fecha');
-  box.innerHTML=`<div class="letter"><div class="folio">Chihuahua, Chih., a ${fechaLarga(fe)}</div>
-    <p><b>${dest}</b><br>P R E S E N T E.-</p>
-    <p>Por medio de la presente se hace constar que <b>${d.nombre}</b> (No. de empleado ${d.empleado||'—'}, grado académico ${d.grado}) ha participado en <b>${rows.length}</b> trabajo(s) de tesis durante el periodo: ${periodo}; <b>${nd}</b> como director(a) y <b>${na}</b> como asesor(a)/revisor(a), conforme al siguiente concentrado:</p>
-    <div class="tablewrap"><table style="font-family:'IBM Plex Sans';">
-      <thead><tr><th>Consec. cargo</th><th>Fecha</th><th>Alumno</th><th>Grado</th><th>Título</th><th>Cargo</th></tr></thead>
-      <tbody>${rows.map(r=>`<tr><td>#${cons[r.d.id]}</td><td>${r.e.fecha}</td><td>${r.e.alumno}</td><td>${r.e.grado}</td><td>${r.e.titulo}</td><td>${r.d.fungio}</td></tr>`).join('')}</tbody></table></div>
-    <p>Sin otro particular, quedo de usted.</p><p style="margin-top:30px;">A T E N T A M E N T E</p></div>`;
+  await pintarSugerenciasConcentrado();
+  const again = document.getElementById('sugg-cc') && document.getElementById('sugg-cc').querySelector('div[data-id], div[data-nombre]');
+  if (again) elegirPersonaConcentrado(again.dataset.id, again.dataset.nombre);
+  else toast(ccSel.rol === 'alumno' ? 'Elige un alumno de la lista.' : 'Elige un docente de la lista.');
+}
+async function pintarSugerenciasConcentrado(){
+  const sugg = document.getElementById('sugg-cc');
+  const inp = document.getElementById('cc-q');
+  if (!sugg || !inp) return;
+  const txt = inp.value.trim();
+  if (txt.length < 2 || !mysqlOk) { sugg.classList.remove('show'); return; }
+  try {
+    const path = ccSel.rol === 'alumno'
+      ? '/api/alumnos/buscar?q=' + encodeURIComponent(txt)
+      : '/api/docentes/buscar?q=' + encodeURIComponent(txt);
+    const data = await apiGet(path);
+    const rows = data.rows || [];
+    sugg.innerHTML = rows.length
+      ? rows.map(r=>`<div data-id="${esc(r.id)}" data-nombre="${esc(r.nombre)}">${esc(r.nombre)} <span class="badge">${esc(r.num_empleado || r.matricula || '')}</span></div>`).join('')
+      : '<div class="none">Sin coincidencias</div>';
+    sugg.classList.add('show');
+    sugg.querySelectorAll('div[data-nombre]').forEach(opt=>opt.addEventListener('click', ()=>{
+      elegirPersonaConcentrado(opt.dataset.id, opt.dataset.nombre);
+    }));
+  } catch (_) { sugg.classList.remove('show'); }
+}
+async function pintarPreviewConcentrado(){
+  const box = document.getElementById('cc-preview');
+  if (!box) return;
+  const tipos = ccTiposParaConsulta();
+  if (!ccSel.nombre) { box.textContent = 'Selecciona un docente o un alumno de las sugerencias.'; return; }
+  if (!tipos.length) { box.textContent = 'Marca al menos un tipo de constancia, o pon un plazo para tomar todas.'; return; }
+  if (!mysqlOk) { box.textContent = 'MySQL no está disponible.'; return; }
+  box.textContent = 'Consultando constancias…';
+  try {
+    const data = await apiGet(urlConcentrado());
+    const c = data.conteos || {};
+    const partes = tipos.map(t => {
+      const n = Number(c[t] || 0);
+      return n ? `${t}: ${n} constancia${n===1?'':'s'}` : `${t}: sin constancias`;
+    });
+    const extra = data.limitado ? ' (máximo 200).' : '.';
+    const plazo = ccPlazoTxt() ? ` Plazo ${ccPlazoTxt().replace(/_/g,' ')}.` : '';
+    box.textContent = `${ccSel.rol === 'alumno' ? 'Alumno' : 'Docente'} ${ccSel.nombre}.${plazo} ` + (data.total ? `Total: ${data.total}. ` : '') + partes.join('. ') + extra;
+  } catch (err) {
+    box.textContent = err.message;
+  }
+}
+async function generarConcentrado(accion){
+  const tipos = ccTiposParaConsulta();
+  const fe = (document.getElementById('cc-fecha') && document.getElementById('cc-fecha').value) || today();
+  const box = document.getElementById('cc-letter');
+  if (!ccSel.nombre) { toast('Elige un docente o un alumno de las sugerencias.'); return; }
+  if (!tipos.length) { toast('Marca al menos un tipo, o pon un plazo para tomar todas.'); return; }
+  try {
+    const data = await apiGet(urlConcentrado());
+    if (!data.total || !(data.rows||[]).length) {
+      box.innerHTML = '';
+      toast('No hay constancias para esa persona y plazo.');
+      return;
+    }
+    const lista = data.rows.map(r => optsDesdeFilaConcentrado(r, fe));
+    ultimaCartasLista = lista;
+    ultimaCartaOpts = lista[0];
+    const etiqueta = ccSel.nombre;
+    const fname = nombreConcentradoWord(etiqueta, tipos, ccPlazoTxt());
+    await saveEmitido({ fecha:fe, tipo:'Concentrado '+tipos.join(', '), dest:'LAG. LUIS FERNANDO RUIZ ROCHA', docente:etiqueta, detalle:data.total+' constancias' });
+    box.innerHTML = `<div id="constancia-print">${lista.map(articuloCartaHtml).join('')}</div>
+      <div class="carta-acciones">
+        <button type="button" class="btn" id="c-imprimir">Imprimir / PDF</button>
+        <button type="button" class="btn ghost" id="c-word">Descargar Word</button>
+      </div>`;
+    bindImprimirCarta(fname, box);
+    if (accion === 'word') descargarCartaWord(fname);
+    else imprimirCarta();
+  } catch (err) { toast(err.message); }
 }
 
 async function renderHistorial(){
@@ -2199,7 +2676,7 @@ function paintAsignacion(){
   document.getElementById('as-count').textContent = 'Total: ' + asState.total;
   document.getElementById('as-mas').hidden = asState.rows.length >= asState.total;
   document.getElementById('as-tbody').innerHTML = asState.rows.length ? asState.rows.map(r=>`<tr>
-    <td class="col-accion admin-only"><button type="button" class="btn small edit-btn as-ed" data-id="${r.id}">Editar</button></td>
+    ${isAdminUi()?`<td class="col-accion"><button type="button" class="btn small edit-btn as-ed" data-id="${r.id}">Editar</button></td>`:''}
     <td>${esc(r.no)||'—'}</td><td>${esc(r.folio_a)||'—'}</td><td>${esc(r.sexo)||'—'}</td>
     <td>${esc(r.nombre_alumno)}</td><td>${esc(r.matricula)||'—'}</td><td>${esc(r.programa)||'—'}</td>
     <td>${esc(r.telefono_a)||'—'}</td><td>${esc(r.correo_a)||'—'}</td><td>${esc(r.folio_m)||'—'}</td>
@@ -2342,69 +2819,115 @@ document.getElementById('as-oficio-btn').addEventListener('click', async ()=>{
   } catch(err){ toast(err.message); }
 });
 
-function initClient(){
-  const key = window.SUPABASE_KEY;
-  if (!window.SUPABASE_URL || !key || String(key).includes('REEMPLAZAR')) return false;
-  const lib = window.supabase;
-  const createClient = lib && (lib.createClient || (lib.default && lib.default.createClient));
-  if (!createClient) return false;
-  sb = createClient(window.SUPABASE_URL, key);
-  return true;
+function resetViewState(){
+  aState.page = 1; aState.rows = []; aState.total = 0;
+  if (typeof dState !== 'undefined') { dState.page = 1; dState.rows = []; dState.total = 0; }
+  bdState.ready = false; bdState.rows = []; bdState.total = 0; bdState.page = 1;
+  actState.ready = false;
+  asState.ready = false; asState.rows = []; asState.total = 0; asState.page = 1;
 }
-function paintAuthMode(){
-  const reg = authMode === 'register';
-  document.getElementById('auth-title').textContent = reg ? 'Crear cuenta' : 'Iniciar sesión';
-  document.getElementById('auth-submit').textContent = reg ? 'Registrarme' : 'Entrar';
-  document.getElementById('auth-switch').textContent = reg ? 'Ya tengo cuenta' : 'Crear cuenta';
-  document.getElementById('auth-nombre-wrap').hidden = !reg;
-  document.getElementById('auth-pass').autocomplete = reg ? 'new-password' : 'current-password';
+function showGuest(){
+  sessionUser = null;
+  authRol = 'consulta';
+  document.getElementById('guest-shell').hidden = false;
+  document.getElementById('app-shell').hidden = true;
 }
-async function enterApp(){
-  const { data: { user } } = await sb.auth.getUser();
-  if (!user) return;
-  let profile = null;
-  for (let i = 0; i < 4; i++) {
-    const res = await sb.from('profiles').select('*').eq('id', user.id).single();
-    if (res.data) { profile = res.data; break; }
-    await new Promise(r => setTimeout(r, 250));
-  }
-  authRol = profile && profile.rol === 'admin' ? 'admin' : 'usuario';
-  await loadAll();
-  document.getElementById('auth-gate').hidden = true;
+function showApp(){
+  document.getElementById('guest-shell').hidden = true;
   document.getElementById('app-shell').hidden = false;
-  setRole(authRol, true);
-  goTab(document.querySelector('.tab.active')?.dataset.tab || 'inicio');
 }
-document.getElementById('auth-switch').addEventListener('click', ()=>{
-  authMode = authMode === 'login' ? 'register' : 'login';
-  showAuthMsg('');
-  paintAuthMode();
+async function enterDemo(){
+  demoMode = true;
+  sessionUser = null;
+  resetViewState();
+  mysqlOk = true;
+  try { await loadAll(); }
+  catch (err) { toast(err.message || 'No se pudo armar la demostración'); }
+  const fallback = document.getElementById('c-alumno-fallback');
+  if (fallback) fallback.hidden = false;
+  showApp();
+  applySessionRole();
+  goTab('inicio');
+}
+async function renderUsuarios(){
+  if (!isAdminUi()) return;
+  const tb = document.getElementById('u-tbody');
+  if (!tb) return;
+  try {
+    const data = await apiGet('/api/usuarios');
+    const yoId = sessionUser && sessionUser.id;
+    tb.innerHTML = (data.rows||[]).map(u=>{
+      const admin = u.rol === 'admin';
+      const activo = Number(u.activo);
+      const self = Number(u.id) === Number(yoId);
+      return `<tr>
+        <td>${esc(u.nombre)}</td><td>${esc(u.usuario)}</td><td>${admin?'Administrador':'Consulta'}</td>
+        <td>${activo?'Activo':'Inactivo'}</td><td>${esc(u.ultimo_acceso)||'—'}</td>
+        <td>${admin || self ? '—' : `
+          <button type="button" class="btn ghost small u-act" data-id="${u.id}" data-activo="${activo?0:1}">${activo?'Desactivar':'Activar'}</button>
+          <button type="button" class="btn ghost small u-pass" data-id="${u.id}">Contraseña</button>
+          <button type="button" class="btn ghost small u-del" data-id="${u.id}">Eliminar</button>
+        `}</td>
+      </tr>`;
+    }).join('') || '<tr><td colspan="6">Sin usuarios.</td></tr>';
+    tb.querySelectorAll('.u-act').forEach(b=>b.addEventListener('click', async ()=>{
+      try { await apiSend('/api/usuarios/'+b.dataset.id, 'PUT', { activo: Number(b.dataset.activo) }); toast('Cuenta actualizada'); renderUsuarios(); }
+      catch(err){ toast(err.message); }
+    }));
+    tb.querySelectorAll('.u-pass').forEach(b=>b.addEventListener('click', async ()=>{
+      const p = prompt('Nueva contraseña (mínimo 8 caracteres):');
+      if (!p) return;
+      try { await apiSend('/api/usuarios/'+b.dataset.id, 'PUT', { password: p }); toast('Contraseña actualizada'); }
+      catch(err){ toast(err.message); }
+    }));
+    tb.querySelectorAll('.u-del').forEach(b=>b.addEventListener('click', async ()=>{
+      if (!confirm('¿Eliminar esta cuenta de consulta?')) return;
+      try { await apiSend('/api/usuarios/'+b.dataset.id, 'DELETE'); toast('Usuario eliminado'); renderUsuarios(); }
+      catch(err){ toast(err.message); }
+    }));
+  } catch (err) { toast(err.message); }
+}
+async function enterApp(user){
+  demoMode = false;
+  sessionUser = user;
+  authRol = user.rol === 'admin' ? 'admin' : 'consulta';
+  mysqlOk = false;
+  resetViewState();
+  await loadAll();
+  showApp();
+  applySessionRole();
+  goTab('inicio');
+}
+function goGuestLogin(){
+  showGuest();
+  const box = document.getElementById('guest-login-box');
+  if (box) box.scrollIntoView({ behavior: 'smooth', block: 'center' });
+  const u = document.getElementById('auth-user');
+  if (u) u.focus();
+}
+['guest-ver-demo','guest-enter-demo'].forEach(id=>{
+  const el = document.getElementById(id);
+  if (el) el.addEventListener('click', ()=>enterDemo());
 });
+document.getElementById('guest-to-login').addEventListener('click', goGuestLogin);
+const btnIrLogin = document.getElementById('btn-ir-login');
+if (btnIrLogin) btnIrLogin.addEventListener('click', goGuestLogin);
 document.getElementById('auth-pass').addEventListener('keydown', e=>{
   if (e.key === 'Enter') document.getElementById('auth-submit').click();
 });
+document.getElementById('auth-user').addEventListener('keydown', e=>{
+  if (e.key === 'Enter') document.getElementById('auth-submit').click();
+});
 document.getElementById('auth-submit').addEventListener('click', async ()=>{
-  if (!sb) { showAuthMsg('Pega la publishable key en config.js (SUPABASE_KEY) y recarga.'); return; }
-  const email = document.getElementById('auth-email').value.trim();
+  const usuario = document.getElementById('auth-user').value.trim();
   const password = document.getElementById('auth-pass').value;
-  const nombre = document.getElementById('auth-nombre').value.trim();
-  if (!email || !password) { showAuthMsg('Escribe correo y contraseña.'); return; }
+  if (!usuario || !password) { showAuthMsg('Escribe usuario y contraseña.'); return; }
   const btn = document.getElementById('auth-submit');
   btn.disabled = true;
   showAuthMsg('');
   try {
-    if (authMode === 'register') {
-      const { data, error } = await sb.auth.signUp({ email, password, options: { data: { nombre: nombre || email } } });
-      if (error) throw error;
-      if (!data.session) {
-        showAuthMsg('Cuenta creada. Confirma el correo o desactiva Confirm email en Supabase y vuelve a entrar.');
-        return;
-      }
-    } else {
-      const { error } = await sb.auth.signInWithPassword({ email, password });
-      if (error) throw error;
-    }
-    await enterApp();
+    const data = await apiSend('/api/auth/login', 'POST', { usuario, password });
+    await enterApp(data.usuario);
   } catch (err) {
     showAuthMsg(err.message || 'No se pudo autenticar');
   } finally {
@@ -2412,39 +2935,34 @@ document.getElementById('auth-submit').addEventListener('click', async ()=>{
   }
 });
 document.getElementById('btn-salir').addEventListener('click', async ()=>{
-  if (!LOGIN_ACTIVO) return;
-  if (sb) await sb.auth.signOut();
+  try { await apiSend('/api/auth/logout', 'POST'); } catch (_) {}
   alumnos = []; docentes = []; expedientes = []; emitidos = [];
-  authRol = 'usuario';
-  document.getElementById('app-shell').hidden = true;
-  document.getElementById('auth-gate').hidden = false;
+  sessionUser = null;
+  location.reload();
+});
+const uCrear = document.getElementById('u-crear');
+if (uCrear) uCrear.addEventListener('click', async ()=>{
+  try {
+    await apiSend('/api/usuarios', 'POST', {
+      nombre: document.getElementById('u-nombre').value.trim(),
+      usuario: document.getElementById('u-usuario').value.trim(),
+      password: document.getElementById('u-pass').value
+    });
+    document.getElementById('u-nombre').value = '';
+    document.getElementById('u-usuario').value = '';
+    document.getElementById('u-pass').value = '';
+    toast('Usuario de consulta creado');
+    renderUsuarios();
+  } catch (err) { toast(err.message); }
 });
 (async function boot(){
-  const hasSb = initClient();
-  if (!LOGIN_ACTIVO) {
-    authRol = 'admin';
-    try { await loadAll(); }
-    catch (err) {
-      if (!hasSb && !mysqlOk) {
-        showAuthMsg(err.message || 'No se pudieron cargar los datos. Revisa MySQL (XAMPP) o config.js.');
-        return;
-      }
-      toast(err.message || 'No se pudieron cargar los datos');
+  showGuest();
+  try {
+    const yo = await fetch(assetUrl('/api/auth/yo'), { credentials:'include' }).then(r=>r.json()).catch(()=>({}));
+    if (yo && yo.usuario) {
+      await enterApp(yo.usuario);
     }
-    document.getElementById('auth-gate').hidden = true;
-    document.getElementById('app-shell').hidden = false;
-    document.getElementById('btn-salir').hidden = true;
-    setRole('admin', true);
-    goTab(document.querySelector('.tab.active')?.dataset.tab || 'inicio');
-    return;
-  }
-  if (!hasSb) {
-    showAuthMsg('Pega la publishable key en config.js (SUPABASE_KEY) y recarga.');
-    return;
-  }
-  const { data } = await sb.auth.getSession();
-  if (data.session) {
-    try { await enterApp(); }
-    catch (err) { showAuthMsg(err.message || 'No se pudieron cargar los datos'); }
+  } catch (err) {
+    showAuthMsg(err.message || 'No se pudieron cargar los datos');
   }
 })();

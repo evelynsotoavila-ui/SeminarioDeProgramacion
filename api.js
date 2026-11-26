@@ -1,4 +1,12 @@
+const fs = require('fs');
+const path = require('path');
+const crypto = require('crypto');
 const { query, withTransaction, conexionError } = require('./db');
+const authN = require('./auth-node');
+
+const UPLOAD_ROOT = path.join(__dirname, 'uploads', 'trabajos');
+const MAX_FILE_BYTES = 10 * 1024 * 1024;
+const ALLOWED_EXT = new Set(['pdf', 'doc', 'docx', 'xls', 'xlsx', 'jpg', 'jpeg', 'png']);
 
 const BD_SORT = {
   no: '`no`', folio: 'folio', alumno: 'alumno', grado: 'grado',
@@ -11,7 +19,9 @@ const BD_SORT = {
 };
 
 function send(res, status, body, type = 'application/json; charset=utf-8') {
-  res.writeHead(status, { 'Content-Type': type });
+  const headers = { 'Content-Type': type };
+  if (res._setCookie) headers['Set-Cookie'] = res._setCookie;
+  res.writeHead(status, headers);
   res.end(typeof body === 'string' ? body : JSON.stringify(body));
 }
 
@@ -27,11 +37,12 @@ function pageLimit(url, def = 50) {
 }
 
 function isAdmin(req) {
-  return String(req.headers['x-rol'] || '') === 'admin';
+  return !!(req._user && req._user.rol === 'admin');
 }
 
 function usuarioDe(req, body) {
-  return String((body && body.usuario) || req.headers['x-usuario'] || 'Administrador').slice(0, 120);
+  if (req._user) return String(req._user.nombre || req._user.usuario).slice(0, 120);
+  return String((body && body.usuario) || 'Sistema').slice(0, 120);
 }
 
 function readBody(req) {
@@ -72,6 +83,127 @@ async function ensureAppTables() {
       KEY idx_app_hist_fecha (creado_en)
     ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`
   );
+  await query(
+    `CREATE TABLE IF NOT EXISTS trabajo_archivos (
+      id INT UNSIGNED NOT NULL AUTO_INCREMENT,
+      trabajo_id INT UNSIGNED NOT NULL,
+      nombre_original VARCHAR(255) NOT NULL,
+      nombre_guardado VARCHAR(255) NOT NULL,
+      ruta VARCHAR(500) NOT NULL,
+      tipo_mime VARCHAR(120) NULL,
+      tamano INT UNSIGNED NULL,
+      fecha_subida DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+      PRIMARY KEY (id),
+      KEY idx_trabajo_archivos_trabajo (trabajo_id)
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`
+  );
+  await query(
+    `CREATE TABLE IF NOT EXISTS usuarios (
+      id INT UNSIGNED NOT NULL AUTO_INCREMENT,
+      nombre VARCHAR(120) NOT NULL,
+      usuario VARCHAR(120) NOT NULL,
+      password_hash VARCHAR(255) NOT NULL,
+      rol ENUM('admin','consulta') NOT NULL DEFAULT 'consulta',
+      activo TINYINT(1) NOT NULL DEFAULT 1,
+      fecha_creacion DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+      ultimo_acceso DATETIME NULL,
+      PRIMARY KEY (id),
+      UNIQUE KEY uq_usuarios_usuario (usuario)
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`
+  );
+  const hay = await query("SELECT id FROM usuarios WHERE usuario = 'admin' LIMIT 1");
+  if (!hay.length) {
+    await query(
+      'INSERT INTO usuarios (nombre, usuario, password_hash, rol, activo) VALUES (?, ?, ?, ?, 1)',
+      ['Administrador', 'admin', '$2y$10$JFyek3CHDcOtegDE9cIbPOe9nMQx/dp/h0e9wBhXyg.1GNSp1HKuK', 'admin']
+    );
+  }
+}
+
+function mapArchivoRow(r) {
+  const rel = String(r.ruta || '').replace(/\\/g, '/');
+  return {
+    id: r.id,
+    trabajo_id: r.trabajo_id,
+    nombre_original: r.nombre_original,
+    tipo_mime: r.tipo_mime,
+    tamano: Number(r.tamano) || 0,
+    fecha_subida: r.fecha_subida,
+    disponible: rel.startsWith('uploads/trabajos/')
+  };
+}
+
+async function archivosDeRegistros(ids) {
+  if (!ids.length) return {};
+  const ph = ids.map(() => '?').join(',');
+  const rows = await query(
+    `SELECT id, trabajo_id, nombre_original, tipo_mime, tamano, fecha_subida, ruta
+     FROM trabajo_archivos WHERE trabajo_id IN (${ph}) ORDER BY fecha_subida ASC, id ASC`,
+    ids
+  );
+  const map = {};
+  for (const r of rows) {
+    const k = String(r.trabajo_id);
+    (map[k] ||= []).push(mapArchivoRow(r));
+  }
+  return map;
+}
+
+function readRaw(req, max = 55e6) {
+  return new Promise((resolve, reject) => {
+    const chunks = [];
+    let n = 0;
+    req.on('data', c => {
+      n += c.length;
+      if (n > max) {
+        reject(new Error('Cuerpo demasiado grande'));
+        req.destroy();
+        return;
+      }
+      chunks.push(c);
+    });
+    req.on('end', () => resolve(Buffer.concat(chunks)));
+    req.on('error', reject);
+  });
+}
+
+function parseMultipart(buf, contentType) {
+  const bm = String(contentType || '').match(/boundary=(?:"([^"]+)"|([^;]+))/i);
+  if (!bm) return [];
+  const boundary = Buffer.from('--' + String(bm[1] || bm[2]).trim());
+  const files = [];
+  let start = buf.indexOf(boundary);
+  while (start !== -1) {
+    const afterBound = start + boundary.length;
+    if (buf.slice(afterBound, afterBound + 2).toString() === '--') break;
+    let payloadStart = afterBound;
+    if (buf[payloadStart] === 13 && buf[payloadStart + 1] === 10) payloadStart += 2;
+    const headerEnd = buf.indexOf(Buffer.from('\r\n\r\n'), payloadStart);
+    if (headerEnd < 0) break;
+    const next = buf.indexOf(boundary, headerEnd + 4);
+    if (next < 0) break;
+    const headers = buf.slice(payloadStart, headerEnd).toString('utf8');
+    const data = buf.slice(headerEnd + 4, next - 2);
+    const nameM = headers.match(/name="([^"]+)"/i);
+    const fileM = headers.match(/filename="([^"]*)"/i);
+    const typeM = headers.match(/Content-Type:\s*([^\r\n]+)/i);
+    if (fileM && fileM[1]) {
+      files.push({
+        field: nameM ? nameM[1] : '',
+        filename: path.basename(String(fileM[1]).replace(/\\/g, '/')),
+        mime: typeM ? typeM[1].trim() : '',
+        buffer: data
+      });
+    }
+    start = next;
+  }
+  return files;
+}
+
+function safeUploadPath(rel) {
+  const norm = String(rel || '').replace(/\\/g, '/');
+  if (!norm.startsWith('uploads/trabajos/') || norm.includes('..')) return null;
+  return path.join(__dirname, ...norm.split('/'));
 }
 
 async function historialInsert(q, row) {
@@ -134,6 +266,20 @@ async function handleApi(req, res, url) {
   const p = url.pathname;
   const m = req.method;
   try {
+    if (p === '/api/auth/login' && m === 'POST') {
+      const body = await readBody(req);
+      return authN.login(req, res, body);
+    }
+    if (p === '/api/auth/logout' && m === 'POST') {
+      return authN.logout(req, res);
+    }
+    const gated = await authN.gate(req, res, p, m);
+    if (!gated.ok) return;
+    req._user = gated.user;
+    if (p === '/api/auth/yo' && m === 'GET') {
+      return authN.yo(req, res, req._user);
+    }
+
     if (p === '/api/salud' && m === 'GET') {
       await query('SELECT 1 AS ok');
       return send(res, 200, { ok: true });
@@ -307,6 +453,8 @@ async function handleApi(req, res, url) {
          LIMIT ${limit} OFFSET ${offset}`,
         params
       );
+      const archMap = await archivosDeRegistros(rows.map(r => r.id));
+      rows.forEach(row => { row.archivos = archMap[String(row.id)] || []; });
       return send(res, 200, { page, limit, total: Number(totalRows[0].n), rows });
     }
 
@@ -383,7 +531,7 @@ async function handleApi(req, res, url) {
             resD.nombre, emptyToNull(b.fungio), emptyToNull(b.punto), emptyToNull(b.ciudad),
             emptyToNull(b.no_caja), emptyToNull(b.capturo), emptyToNull(b.fecha_captura),
             emptyToNull(b.archivo), emptyToNull(b.digital), emptyToNull(b.programa),
-            resD.noEmp, emptyToNull(b.observaciones), emptyToNull(b.pdf), emptyToNull(b.cd),
+            resD.noEmp, emptyToNull(b.observaciones), Object.prototype.hasOwnProperty.call(b, 'pdf') ? emptyToNull(b.pdf) : prev[0].pdf, emptyToNull(b.cd),
             resD.id, id
           ]
         );
@@ -614,6 +762,140 @@ async function handleApi(req, res, url) {
       });
     }
 
+    if (p === '/api/constancias/concentrado' && m === 'GET') {
+      const persona = String(url.searchParams.get('persona') || 'docente').toLowerCase();
+      if (persona !== 'docente' && persona !== 'alumno') {
+        return send(res, 400, { error: 'Elige docente o alumno.' });
+      }
+      const personaId = Number(url.searchParams.get('id') || 0);
+      const personaNombre = String(url.searchParams.get('nombre') || '').trim();
+      if (!personaId && personaNombre.length < 2) {
+        return send(res, 400, { error: 'Selecciona un docente o un alumno.' });
+      }
+      const pedidos = String(url.searchParams.get('tipos') || '').split(',').map(s => s.trim()).filter(Boolean);
+      const permitidos = { '3.3.1': true, '3.3.2': true, '3.3.3': true };
+      const tipos = [];
+      for (const t of pedidos) {
+        if (!permitidos[t]) return send(res, 400, { error: 'Tipo de constancia no válido. Solo 3.3.1, 3.3.2 o 3.3.3.' });
+        if (!tipos.includes(t)) tipos.push(t);
+      }
+      const anio = String(url.searchParams.get('anio') || '').trim();
+      const desde = String(url.searchParams.get('desde') || '').trim();
+      const hasta = String(url.searchParams.get('hasta') || '').trim();
+      const hayPlazo = /^\d{4}$/.test(anio) || /^\d{4}-\d{2}-\d{2}$/.test(desde) || /^\d{4}-\d{2}-\d{2}$/.test(hasta);
+      if (!tipos.length) {
+        if (hayPlazo) tipos.push('3.3.1', '3.3.2', '3.3.3');
+        else return send(res, 400, { error: 'Marca al menos un tipo de constancia, o pon un plazo para tomar todas.' });
+      }
+      const likes = tipos.map(() => 'b.punto LIKE ?');
+      const params = [];
+      let wherePersona = '';
+      let personaOut = { rol: persona, id: personaId || null, nombre: personaNombre };
+      if (persona === 'docente') {
+        let doc = null;
+        if (personaId) {
+          const docs = await query('SELECT id, nombre, num_empleado, sexo FROM docentes WHERE id = ?', [personaId]);
+          if (!docs.length) return send(res, 404, { error: 'Docente no encontrado' });
+          doc = docs[0];
+        } else {
+          const docs = await query('SELECT id, nombre, num_empleado, sexo FROM docentes WHERE nombre = ? LIMIT 1', [personaNombre]);
+          doc = docs[0] || null;
+        }
+        if (doc) {
+          personaOut = { rol: 'docente', id: doc.id, nombre: doc.nombre, num_empleado: doc.num_empleado, sexo: doc.sexo };
+          wherePersona = '(b.docente_id = ? OR b.docente = ?)';
+          params.push(doc.id, doc.nombre);
+        } else {
+          wherePersona = 'b.docente = ?';
+          params.push(personaNombre);
+        }
+      } else {
+        let alu = null;
+        if (personaId) {
+          const rows = await query('SELECT id, nombre FROM alumnos WHERE id = ?', [personaId]);
+          if (!rows.length) return send(res, 404, { error: 'Alumno no encontrado' });
+          alu = rows[0];
+        } else {
+          const rows = await query('SELECT id, nombre FROM alumnos WHERE nombre = ? LIMIT 1', [personaNombre]);
+          alu = rows[0] || { id: 0, nombre: personaNombre };
+        }
+        personaOut = { rol: 'alumno', id: alu.id || null, nombre: alu.nombre };
+        wherePersona = `(b.alumno LIKE ? OR EXISTS (
+          SELECT 1 FROM bd_alumnos ba JOIN alumnos a ON a.id = ba.alumno_id
+          WHERE ba.bd_id = b.id AND (a.id = ? OR a.nombre = ?)
+        ))`;
+        params.push('%' + alu.nombre + '%', alu.id || 0, alu.nombre);
+      }
+      let wherePlazo = '';
+      if (/^\d{4}-\d{2}-\d{2}$/.test(desde) || /^\d{4}-\d{2}-\d{2}$/.test(hasta)) {
+        if (/^\d{4}-\d{2}-\d{2}$/.test(desde)) { wherePlazo += ' AND DATE(b.fecha_elaboracion) >= ?'; params.push(desde); }
+        if (/^\d{4}-\d{2}-\d{2}$/.test(hasta)) { wherePlazo += ' AND DATE(b.fecha_elaboracion) <= ?'; params.push(hasta); }
+      } else if (/^\d{4}$/.test(anio)) {
+        wherePlazo += ' AND (b.anio = ? OR YEAR(b.fecha_elaboracion) = ?)';
+        params.push(Number(anio), Number(anio));
+      }
+      tipos.forEach(t => params.push('%' + t + '%'));
+      const filas = await query(
+        `SELECT b.id, b.anio, b.folio, b.alumno, b.grado, b.titulo_tesis, b.fecha_elaboracion,
+                b.docente, b.fungio, b.punto, b.programa, b.docente_id,
+                d.sexo AS docente_sexo, d.num_empleado
+         FROM bd b
+         LEFT JOIN docentes d ON d.id = b.docente_id
+         WHERE ${wherePersona}
+           ${wherePlazo}
+           AND (${likes.join(' OR ')})
+         ORDER BY
+           CASE
+             WHEN b.punto LIKE '%3.3.1%' THEN 1
+             WHEN b.punto LIKE '%3.3.2%' THEN 2
+             WHEN b.punto LIKE '%3.3.3%' THEN 3
+             ELSE 9
+           END,
+           b.fecha_elaboracion IS NULL, b.fecha_elaboracion ASC, b.id ASC
+         LIMIT 200`,
+        params
+      );
+      const tipoDe = punto => {
+        const ptxt = String(punto || '').toUpperCase();
+        if (ptxt.includes('3.3.2')) return '3.3.2';
+        if (ptxt.includes('3.3.3')) return '3.3.3';
+        if (ptxt.includes('3.3.1')) return '3.3.1';
+        return null;
+      };
+      const conteos = { '3.3.1': 0, '3.3.2': 0, '3.3.3': 0 };
+      const rows = [];
+      for (const r of filas) {
+        const tipo = tipoDe(r.punto);
+        if (!tipo || !tipos.includes(tipo)) continue;
+        conteos[tipo]++;
+        rows.push({
+          id: r.id,
+          tipo,
+          folio: r.folio,
+          alumno: r.alumno,
+          grado: r.grado,
+          titulo_tesis: r.titulo_tesis,
+          fecha_elaboracion: r.fecha_elaboracion,
+          fungio: r.fungio,
+          punto: r.punto,
+          docente: r.docente || '',
+          sexo: r.docente_sexo || '',
+          empleado: r.num_empleado || ''
+        });
+      }
+      return send(res, 200, {
+        persona: personaOut,
+        tipos,
+        anio: /^\d{4}$/.test(anio) ? anio : '',
+        desde: /^\d{4}-\d{2}-\d{2}$/.test(desde) ? desde : '',
+        hasta: /^\d{4}-\d{2}-\d{2}$/.test(hasta) ? hasta : '',
+        conteos,
+        total: rows.length,
+        limitado: filas.length >= 200,
+        rows
+      });
+    }
+
     if (p === '/api/constancias' && m === 'GET') {
       const folio = (url.searchParams.get('folio') || '').trim();
       if (!folio) return send(res, 400, { error: 'Escribe el folio.' });
@@ -775,6 +1057,160 @@ async function handleApi(req, res, url) {
         );
       }
       return send(res, 200, { found: true, tipo, rows, relacionados });
+    }
+
+    const archPath = p.match(/^\/api\/bd\/(\d+)\/archivos$/);
+    if (archPath) {
+      const trabajoId = Number(archPath[1]);
+      const existe = await query('SELECT id FROM bd WHERE id = ?', [trabajoId]);
+      if (!existe.length) return send(res, 404, { error: 'Registro no encontrado' });
+      if (m === 'GET') {
+        const map = await archivosDeRegistros([trabajoId]);
+        return send(res, 200, { archivos: map[String(trabajoId)] || [] });
+      }
+      if (m === 'POST') {
+        if (!isAdmin(req)) return send(res, 403, { error: 'Solo el administrador puede subir archivos.' });
+        const raw = await readRaw(req);
+        const parts = parseMultipart(raw, req.headers['content-type']);
+        const dir = path.join(UPLOAD_ROOT, String(trabajoId));
+        fs.mkdirSync(dir, { recursive: true });
+        const subidos = [];
+        const errores = [];
+        for (const part of parts) {
+          const orig = part.filename || 'archivo';
+          const ext = path.extname(orig).slice(1).toLowerCase();
+          if (!ALLOWED_EXT.has(ext)) {
+            errores.push(orig + ': tipo no permitido. Usa PDF, Word, Excel, JPG o PNG.');
+            continue;
+          }
+          if (part.buffer.length > MAX_FILE_BYTES) {
+            errores.push(orig + ': supera el máximo de 10 MB.');
+            continue;
+          }
+          const guardado = crypto.randomBytes(16).toString('hex') + '.' + ext;
+          const dest = path.join(dir, guardado);
+          fs.writeFileSync(dest, part.buffer);
+          const rel = 'uploads/trabajos/' + trabajoId + '/' + guardado;
+          const ins = await query(
+            `INSERT INTO trabajo_archivos (trabajo_id, nombre_original, nombre_guardado, ruta, tipo_mime, tamano)
+             VALUES (?, ?, ?, ?, ?, ?)`,
+            [trabajoId, orig, guardado, rel, part.mime || null, part.buffer.length]
+          );
+          subidos.push({
+            id: ins.insertId,
+            trabajo_id: trabajoId,
+            nombre_original: orig,
+            tipo_mime: part.mime || null,
+            tamano: part.buffer.length,
+            disponible: true
+          });
+        }
+        if (!subidos.length && errores.length) return send(res, 400, { error: errores.join(' '), errores });
+        if (!subidos.length) return send(res, 400, { error: 'Elige uno o más archivos.' });
+        return send(res, 201, { archivos: subidos, errores });
+      }
+    }
+
+    if (p === '/api/usuarios' && m === 'GET') {
+      if (!isAdmin(req)) return send(res, 403, { error: 'No tienes permiso' });
+      const rows = await query(
+        'SELECT id, nombre, usuario, rol, activo, fecha_creacion, ultimo_acceso FROM usuarios ORDER BY rol, nombre'
+      );
+      return send(res, 200, { rows });
+    }
+    if (p === '/api/usuarios' && m === 'POST') {
+      if (!isAdmin(req)) return send(res, 403, { error: 'No tienes permiso' });
+      const body = await readBody(req);
+      const nombre = String(body.nombre || '').trim();
+      const usuario = String(body.usuario || '').trim();
+      const pass = String(body.password || '');
+      if (!nombre || !usuario || !pass) return send(res, 400, { error: 'Nombre, usuario y contraseña son obligatorios.' });
+      if (pass.length < 8) return send(res, 400, { error: 'La contraseña debe tener al menos 8 caracteres.' });
+      const dup = await query('SELECT id FROM usuarios WHERE usuario = ?', [usuario]);
+      if (dup.length) return send(res, 409, { error: 'Ese usuario ya existe.' });
+      const hash = authN.phpPasswordHash(pass);
+      const ins = await query(
+        'INSERT INTO usuarios (nombre, usuario, password_hash, rol, activo) VALUES (?, ?, ?, ?, 1)',
+        [nombre, usuario, hash, 'consulta']
+      );
+      return send(res, 201, { ok: true, id: ins.insertId });
+    }
+    const userPath = p.match(/^\/api\/usuarios\/(\d+)$/);
+    if (userPath && m === 'PUT') {
+      if (!isAdmin(req)) return send(res, 403, { error: 'No tienes permiso' });
+      const id = Number(userPath[1]);
+      const rows = await query('SELECT id, rol FROM usuarios WHERE id = ?', [id]);
+      if (!rows.length) return send(res, 404, { error: 'Usuario no encontrado' });
+      const body = await readBody(req);
+      const nombre = body.nombre != null ? String(body.nombre).trim() : null;
+      const pass = body.password != null ? String(body.password) : '';
+      const activo = Object.prototype.hasOwnProperty.call(body, 'activo') ? (body.activo ? 1 : 0) : null;
+      if (rows[0].rol === 'admin' && activo === 0) return send(res, 403, { error: 'No tienes permiso' });
+      if (id === req._user.id && activo === 0) return send(res, 403, { error: 'No puedes desactivar tu propia cuenta.' });
+      if (nombre) await query('UPDATE usuarios SET nombre = ? WHERE id = ?', [nombre, id]);
+      if (activo !== null) await query('UPDATE usuarios SET activo = ? WHERE id = ?', [activo, id]);
+      if (pass) {
+        if (pass.length < 8) return send(res, 400, { error: 'La contraseña debe tener al menos 8 caracteres.' });
+        await query('UPDATE usuarios SET password_hash = ? WHERE id = ?', [authN.phpPasswordHash(pass), id]);
+      }
+      return send(res, 200, { ok: true });
+    }
+    if (userPath && m === 'DELETE') {
+      if (!isAdmin(req)) return send(res, 403, { error: 'No tienes permiso' });
+      const id = Number(userPath[1]);
+      if (id === req._user.id) return send(res, 403, { error: 'No puedes eliminar tu propia cuenta.' });
+      const rows = await query('SELECT id, rol FROM usuarios WHERE id = ?', [id]);
+      if (!rows.length) return send(res, 404, { error: 'Usuario no encontrado' });
+      if (rows[0].rol === 'admin') return send(res, 403, { error: 'No tienes permiso' });
+      await query('DELETE FROM usuarios WHERE id = ?', [id]);
+      return send(res, 200, { ok: true });
+    }
+
+    const fileDel = p.match(/^\/api\/archivos\/(\d+)$/);
+    if (fileDel && m === 'DELETE') {
+      if (!isAdmin(req)) return send(res, 403, { error: 'Solo el administrador puede eliminar archivos.' });
+      const fid = Number(fileDel[1]);
+      const rows = await query('SELECT id, ruta FROM trabajo_archivos WHERE id = ?', [fid]);
+      if (!rows.length) return send(res, 404, { error: 'Archivo no encontrado' });
+      const abs = safeUploadPath(rows[0].ruta);
+      await query('DELETE FROM trabajo_archivos WHERE id = ?', [fid]);
+      if (abs && fs.existsSync(abs)) {
+        try { fs.unlinkSync(abs); } catch (_) {}
+      }
+      return send(res, 200, { ok: true });
+    }
+
+    if (p === '/descargar_archivo.php' && m === 'GET') {
+      if (!req._user) {
+        res.writeHead(401, { 'Content-Type': 'text/plain; charset=utf-8' });
+        res.end('Inicia sesión para continuar.');
+        return;
+      }
+      const id = Number(url.searchParams.get('id') || 0);
+      if (!id) return send(res, 400, { error: 'Falta el archivo.' });
+      const rows = await query(
+        'SELECT id, nombre_original, ruta, tipo_mime FROM trabajo_archivos WHERE id = ?',
+        [id]
+      );
+      if (!rows.length) return send(res, 404, { error: 'Archivo no encontrado' });
+      const abs = safeUploadPath(rows[0].ruta);
+      if (!abs || !fs.existsSync(abs)) {
+        res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' });
+        res.end('El archivo ya no está en el servidor.');
+        return;
+      }
+      const nombre = String(rows[0].nombre_original || 'archivo').replace(/["\r\n]/g, '');
+      const mime = rows[0].tipo_mime || 'application/octet-stream';
+      const stat = fs.statSync(abs);
+      res.writeHead(200, {
+        'Content-Type': mime,
+        'Content-Length': stat.size,
+        'Content-Disposition': `attachment; filename="${nombre}"; filename*=UTF-8''${encodeURIComponent(nombre)}`,
+        'X-Content-Type-Options': 'nosniff',
+        'Cache-Control': 'private, max-age=0'
+      });
+      fs.createReadStream(abs).pipe(res);
+      return;
     }
 
     return send(res, 404, { error: 'Ruta no encontrada' });

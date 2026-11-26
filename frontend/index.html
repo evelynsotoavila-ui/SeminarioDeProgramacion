@@ -8,26 +8,43 @@
 </head>
 <body>
 
-<div id="auth-gate">
-  <div class="card">
-    <h3 id="auth-title">Iniciar sesión</h3>
-    <div class="field" id="auth-nombre-wrap" hidden>
-      <label>Nombre</label>
-      <input id="auth-nombre" autocomplete="name" placeholder="Tu nombre">
+<div id="guest-shell">
+  <div class="topbar">
+    <h1>PROGEST</h1>
+    <span>Sistema de registro de tesis — Facultad de Contaduría y Administración</span>
+    <div class="rolebox">
+      <span class="roleflag">Invitado</span>
+      <button class="rolebtn" type="button" id="guest-ver-demo">Ver demostración</button>
+      <button class="rolebtn on" type="button" id="guest-to-login">Iniciar sesión</button>
     </div>
-    <div class="field">
-      <label>Correo</label>
-      <input id="auth-email" type="email" autocomplete="username" placeholder="correo@uach.mx">
+  </div>
+  <div class="guest-layout">
+    <div class="card guest-intro">
+      <div class="menuhead" style="padding-top:8px;">
+        <div class="crest">FCA</div>
+        <h2>Universidad Autónoma de Chihuahua</h2>
+        <p>Facultad de Contaduría y Administración — Secretaría de Investigación y Posgrado</p>
+      </div>
+      <p class="lede">Consulta pública de demostración. Los listados de abajo son <b>ficticios</b> y no corresponden a personas ni archivos reales. Para ver el registro institucional inicia sesión.</p>
     </div>
-    <div class="field">
-      <label>Contraseña</label>
-      <input id="auth-pass" type="password" autocomplete="current-password" placeholder="Mínimo 6 caracteres">
-    </div>
-    <div style="display:flex;gap:10px;flex-wrap:wrap;">
+    <div class="card guest-login" id="guest-login-box">
+      <h3>Iniciar sesión</h3>
+      <div class="field">
+        <label>Usuario</label>
+        <input id="auth-user" autocomplete="username" placeholder="admin">
+      </div>
+      <div class="field">
+        <label>Contraseña</label>
+        <input id="auth-pass" type="password" autocomplete="current-password">
+      </div>
       <button class="btn" id="auth-submit" type="button">Entrar</button>
-      <button class="btn ghost" id="auth-switch" type="button">Crear cuenta</button>
+      <p class="note" id="auth-msg" hidden></p>
     </div>
-    <p class="note" id="auth-msg" hidden></p>
+    <div class="card guest-demo-cta">
+      <h3>¿Quieres ver cómo funciona?</h3>
+      <p class="lede">Entra a una copia de las pantallas reales (inicio, alumnos, docentes, base de datos, constancias, oficios…) con <b>datos ficticios</b>. No se muestra ni se toca la base institucional. No puedes crear, editar ni eliminar.</p>
+      <button type="button" class="btn" id="guest-enter-demo">Explorar demostración</button>
+    </div>
   </div>
 </div>
 
@@ -37,18 +54,17 @@
 <div class="topbar">
   <h1 id="brand-home">Registro de Tesis</h1>
   <span>Prototipo funcional — validación de mejoras solicitadas</span>
-  <div class="rolebox">
-    <span class="roleflag">Ver como:</span>
-    <button class="rolebtn on" id="role-admin">Administrador</button>
-    <button class="rolebtn" id="role-usuario">Usuario (solo lectura)</button>
-    <button class="rolebtn" id="btn-salir" type="button">Salir</button>
-  </div>
+    <div class="rolebox">
+      <span class="roleflag" id="session-who">—</span>
+      <button class="rolebtn" id="btn-ir-login" type="button" hidden>Iniciar sesión</button>
+      <button class="rolebtn" id="btn-salir" type="button">Cerrar sesión</button>
+    </div>
 </div>
 
 <div class="app">
   <div class="rail">
     <button class="tab active" data-tab="inicio"><span class="n">00</span>Inicio</button>
-    <button class="tab" data-tab="registro"><span class="n">01</span>Registro Tesis</button>
+    <button class="tab admin-only" data-tab="registro"><span class="n">01</span>Registro Tesis</button>
     <button class="tab" data-tab="alumnos"><span class="n">02</span>Alumnos</button>
     <button class="tab" data-tab="docentes"><span class="n">03</span>Docentes</button>
     <button class="tab" data-tab="actividad"><span class="n">04</span>Actividad Docente</button>
@@ -57,9 +73,12 @@
     <button class="tab" data-tab="constancias"><span class="n">07</span>Constancias</button>
     <button class="tab" data-tab="asignacion"><span class="n">08</span>Asignación / Oficio</button>
     <button class="tab" data-tab="historial"><span class="n">09</span>Historial</button>
+    <button class="tab admin-only" data-tab="usuarios"><span class="n">10</span>Usuarios</button>
   </div>
 
   <div class="main"><div class="sheet">
+    <div class="note sage" id="demo-banner" hidden>Estás en demostración: nombres y folios son de prueba. La base real está oculta. Puedes recorrer las pestañas y generar una constancia de ejemplo; no se guarda nada institucional.</div>
+
 
     <div class="section active" id="sec-inicio">
       <div class="menuhead">
@@ -68,7 +87,7 @@
         <p>Facultad de Contaduría y Administración — Secretaría de Investigación y Posgrado</p>
       </div>
       <div class="menugrid">
-        <button class="menubtn" data-go="registro">REGISTRO TESIS</button>
+        <button class="menubtn admin-only" data-go="registro">REGISTRO TESIS</button>
         <button class="menubtn" data-go="bd">BASE DE DATOS</button>
         <button class="menubtn" data-go="docentes">DOCENTES</button>
         <button class="menubtn" data-go="busqueda">BUSQUEDA</button>
@@ -80,11 +99,12 @@
         <button class="menubtn" data-go="asignacion" data-modo="bd">BD ASIGNACIÓN ASESOR</button>
         <button class="menubtn" data-go="asignacion" data-modo="oficio">OFICIO ASIGNACIÓN</button>
         <button class="menubtn" data-go="alumnos" style="grid-column:1/-1;">ALUMNOS</button>
+        <button class="menubtn admin-only" data-go="usuarios" style="grid-column:1/-1;">USUARIOS</button>
       </div>
       <p class="menunote">Los botones de tu menú ya están aquí, más el módulo de Alumnos que agregamos. Cada uno abre su pantalla en el panel de la izquierda.</p>
     </div>
 
-    <div class="section" id="sec-registro">
+    <div class="section admin-only" id="sec-registro">
       <h2>Nueva Tesis</h2>
       <p class="lede">El alumno se busca en la base de Alumnos ya registrados. Al elegir el grado, solo aparecen los campos de docente que corresponden: 3 en Licenciatura, 4 en Maestría y 5 en Doctorado. Se capturan también Punto, quién capturó, Archivo, Digital y Observaciones — igual que en tu hoja Base de Datos.</p>
       <div class="readonly-note">🔒 Estás viendo este módulo como <b>usuario de solo lectura</b>. Solo un administrador puede capturar tesis nuevas.</div>
@@ -303,11 +323,17 @@
           <div class="field"><label>Archivo</label><select id="bd-f-archivo"><option value="">—</option><option>SI</option><option>NO</option></select></div>
           <div class="field"><label>Digital</label><select id="bd-f-digital"><option value="">—</option><option>SI</option><option>NO</option></select></div>
           <div class="field"><label>Programa</label><input id="bd-f-programa"></div>
-          <div class="field"><label>PDF</label><input id="bd-f-pdf"></div>
+          <div class="field"><label>CD</label><input id="bd-f-cd"></div>
         </div>
         <div class="row2">
-          <div class="field"><label>CD</label><input id="bd-f-cd"></div>
-          <div class="field"><label>Observaciones</label><input id="bd-f-obs"></div>
+          <div class="field" style="grid-column:1 / -1;"><label>Observaciones</label><input id="bd-f-obs"></div>
+        </div>
+        <div class="field" id="bd-archivos-box">
+          <label>Archivos del registro</label>
+          <p class="lede" style="margin:0 0 8px;">PDF, Word, Excel o imagen. Máximo 10 MB cada uno. Puedes agregar más después sin borrar los anteriores.</p>
+          <input type="file" id="bd-f-archivos" multiple accept=".pdf,.doc,.docx,.xls,.xlsx,.jpg,.jpeg,.png">
+          <button type="button" class="btn ghost small" id="bd-f-archivos-subir" style="margin-top:8px;">Subir archivos</button>
+          <div id="bd-archivos-lista" style="margin-top:10px;"></div>
         </div>
         <button type="button" class="btn" id="bd-guardar">Guardar cambios</button>
         <button type="button" class="btn ghost" id="bd-cancelar">Limpiar</button>
@@ -335,7 +361,7 @@
             <th data-sort="programa">Programa</th>
             <th data-sort="no_empleado">No. Empleado</th>
             <th data-sort="observaciones">Observaciones</th>
-            <th data-sort="pdf">PDF</th>
+            <th>PDF</th>
             <th data-sort="cd">CD</th>
           </tr></thead>
           <tbody id="bd-tbody"></tbody>
@@ -360,7 +386,7 @@
     <div class="section" id="sec-constancias">
       <h2>Generación de Constancias</h2>
       <p class="lede">Cubre Constancia Individual, 3.3.1, 3.3.3 y 3.3.2 con la misma pantalla — solo cambia el filtro de Punto. El número de empleado y el grado del docente se toman en vivo desde Docentes; el grado del alumno queda protegido pero es editable con un clic.</p>
-      <div class="readonly-note">🔒 Como usuario de solo lectura puedes consultar y generar constancias, pero no corregir el grado del alumno.</div>
+      <div class="readonly-note">🔒 Consulta: puedes generar constancias y ajustar grado o nombre <b>solo en la carta</b>. Eso no modifica la base de datos.</div>
 
       <div class="filterrow" id="c-modorow"></div>
       <div class="card" id="c-card-ind">
@@ -387,22 +413,64 @@
       <div id="c-letterwrap"></div>
 
       <div class="card" id="c-card-var">
-        <h3>Constancia de varias tesis (concentrado)</h3>
+        <h3>Concentrado de constancias</h3>
+        <div class="filterrow" id="cc-personarow"></div>
+        <div class="row2">
+          <div class="field autowrap">
+            <label id="cc-q-label">Buscar docente</label>
+            <input id="cc-q" autocomplete="off" placeholder="Escribe el nombre y elige a la persona…">
+            <div class="suggestions" id="sugg-cc"></div>
+          </div>
+          <div class="field"><button type="button" class="btn" id="cc-buscar" style="margin-top:18px;">Buscar</button></div>
+        </div>
+        <p id="cc-sel" class="lede" style="margin:0 0 12px;">Elige un docente de las sugerencias para generar sus constancias.</p>
+        <div class="field">
+          <label>Tipo de constancia</label>
+          <div class="cc-tipos">
+            <label class="cc-check"><input type="checkbox" id="cc-t-331" value="3.3.1"> 3.3.1</label>
+            <label class="cc-check"><input type="checkbox" id="cc-t-332" value="3.3.2"> 3.3.2</label>
+            <label class="cc-check"><input type="checkbox" id="cc-t-333" value="3.3.3"> 3.3.3</label>
+            <label class="cc-check"><input type="checkbox" id="cc-t-todas"> Todas</label>
+          </div>
+        </div>
         <div class="row3">
-          <div class="field"><label>Docente</label><select id="cc-doc"></select></div>
-          <div class="field"><label>Cargo</label><select id="cc-cargo"><option value="ALL">Todos</option><option value="DIR">Director(a)</option><option value="ASE">Asesor(a)/Revisor(a)</option></select></div>
-          <div class="field"><label>Tipo de grado</label><select id="cc-grado"><option value="all">Todos</option><option>Licenciatura</option><option>Maestría</option><option>Doctorado</option></select></div>
+          <div class="field"><label>Año (opcional)</label><input id="cc-anio" type="number" min="1990" max="2100" placeholder="Ej. 2018"></div>
+          <div class="field"><label>Desde</label><input id="cc-desde" type="date"></div>
+          <div class="field"><label>Hasta</label><input id="cc-hasta" type="date"></div>
         </div>
-        <div class="row4">
-          <div class="field"><label>Desde (mes/año) — vacío = sin límite</label><input id="cc-desde" type="month"></div>
-          <div class="field"><label>Hasta (mes/año) — vacío = sin límite</label><input id="cc-hasta" type="month"></div>
-          <div class="field"><label>Dirigida a (captura manual)</label><input id="cc-dest" placeholder="Ej. Dr. Nombre Apellido, Director de RH"></div>
+        <p class="note sage">El plazo usa la fecha de conclusión de la tesis. Si pones un año, se toman las de ese año; si pones fechas, el rango del calendario. Vacío = todo el historial de esa persona.</p>
+        <div class="row2">
           <div class="field"><label>Fecha de emisión</label><input id="cc-fecha" type="date"></div>
+          <div></div>
         </div>
-        <div class="note">Para un año completo elige enero a diciembre; para todos los años deja Desde y Hasta vacíos.</div>
-        <button class="btn" id="cc-generar" style="margin-top:14px;">Generar concentrado</button>
+        <div id="cc-preview" class="lede" style="margin:8px 0 12px;">Selecciona a la persona y marca al menos un tipo (o pon un plazo para tomar todas).</div>
+        <div class="carta-acciones" style="margin:0;">
+          <button type="button" class="btn" id="cc-imprimir">Imprimir</button>
+          <button type="button" class="btn ghost" id="cc-word">Descargar Word</button>
+        </div>
       </div>
       <div id="cc-letter"></div>
+    </div>
+
+    <div class="section admin-only" id="sec-usuarios">
+      <h2>Usuarios</h2>
+      <p class="lede">Solo el administrador crea cuentas de consulta, las activa o desactiva y restablece contraseñas. No se pueden crear otros administradores desde aquí.</p>
+      <div class="card">
+        <h3>Nueva cuenta de consulta</h3>
+        <div class="row3">
+          <div class="field"><label>Nombre</label><input id="u-nombre" autocomplete="name"></div>
+          <div class="field"><label>Usuario</label><input id="u-usuario" autocomplete="off"></div>
+          <div class="field"><label>Contraseña</label><input id="u-pass" type="password" autocomplete="new-password"></div>
+        </div>
+        <button type="button" class="btn" id="u-crear">Crear usuario de consulta</button>
+      </div>
+      <div class="card">
+        <h3>Cuentas</h3>
+        <div class="tablewrap"><table class="excel-table">
+          <thead><tr><th>Nombre</th><th>Usuario</th><th>Rol</th><th>Estado</th><th>Último acceso</th><th>Acción</th></tr></thead>
+          <tbody id="u-tbody"></tbody>
+        </table></div>
+      </div>
     </div>
 
     <div class="section" id="sec-historial">
@@ -506,7 +574,7 @@
 
 </div>
 
-<script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2/dist/umd/supabase.js"></script>
+<script src="demo-data.js"></script>
 <script src="config.js"></script>
 <script src="app.js"></script>
 </body>

@@ -21,7 +21,7 @@ const types = {
 
 const server = http.createServer(async (req, res) => {
   const url = new URL(req.url || '/', 'http://127.0.0.1');
-  if (url.pathname.startsWith('/api/')) {
+  if (url.pathname.startsWith('/api/') || url.pathname === '/descargar_archivo.php') {
     await handleApi(req, res, url);
     return;
   }

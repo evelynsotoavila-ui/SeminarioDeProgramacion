@@ -11,7 +11,7 @@ mysqli_report(MYSQLI_REPORT_ERROR | MYSQLI_REPORT_STRICT);
 $db_host = 'localhost';
 $db_name = 'josefr41_progest';
 $db_user = 'josefr41_progest';
-$db_pass = '';
+$db_pass = 'E5trella230704';
 
 // --- Local XAMPP ---
 // $db_host = 'localhost';

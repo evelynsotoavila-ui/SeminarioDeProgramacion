@@ -29,13 +29,14 @@ function page_limit(int $def = 50): array {
 }
 
 function is_admin(): bool {
-  $rol = $_SERVER['HTTP_X_ROL'] ?? '';
-  return $rol === 'admin';
+  return function_exists('auth_es_admin') && auth_es_admin();
 }
 
 function usuario_de(?array $body): string {
-  $u = ($body['usuario'] ?? '') ?: ($_SERVER['HTTP_X_USUARIO'] ?? 'Administrador');
-  return substr((string)$u, 0, 120);
+  $u = function_exists('auth_usuario') ? auth_usuario() : null;
+  if ($u) return substr($u['nombre'] ?: $u['usuario'], 0, 120);
+  $fallback = ($body['usuario'] ?? '') ?: 'Sistema';
+  return substr((string)$fallback, 0, 120);
 }
 
 function read_body(): array {
@@ -130,6 +131,103 @@ function ensure_app_tables(mysqli $db): void {
       KEY idx_app_hist_fecha (creado_en)
     ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci"
   );
+  $db->query(
+    "CREATE TABLE IF NOT EXISTS trabajo_archivos (
+      id INT UNSIGNED NOT NULL AUTO_INCREMENT,
+      trabajo_id INT UNSIGNED NOT NULL,
+      nombre_original VARCHAR(255) NOT NULL,
+      nombre_guardado VARCHAR(255) NOT NULL,
+      ruta VARCHAR(500) NOT NULL,
+      tipo_mime VARCHAR(120) NULL,
+      tamano INT UNSIGNED NULL,
+      fecha_subida DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+      PRIMARY KEY (id),
+      KEY idx_trabajo_archivos_trabajo (trabajo_id)
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci"
+  );
+  $db->query(
+    "CREATE TABLE IF NOT EXISTS usuarios (
+      id INT UNSIGNED NOT NULL AUTO_INCREMENT,
+      nombre VARCHAR(120) NOT NULL,
+      usuario VARCHAR(120) NOT NULL,
+      password_hash VARCHAR(255) NOT NULL,
+      rol ENUM('admin','consulta') NOT NULL DEFAULT 'consulta',
+      activo TINYINT(1) NOT NULL DEFAULT 1,
+      fecha_creacion DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+      ultimo_acceso DATETIME NULL,
+      PRIMARY KEY (id),
+      UNIQUE KEY uq_usuarios_usuario (usuario)
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci"
+  );
+  $hay = $db->query("SELECT id FROM usuarios WHERE usuario = 'admin' LIMIT 1");
+  if ($hay && $hay->num_rows === 0) {
+    $hash = '$2y$10$JFyek3CHDcOtegDE9cIbPOe9nMQx/dp/h0e9wBhXyg.1GNSp1HKuK';
+    $stmt = $db->prepare('INSERT INTO usuarios (nombre, usuario, password_hash, rol, activo) VALUES (?, ?, ?, ?, 1)');
+    $stmt->execute(['Administrador', 'admin', $hash, 'admin']);
+    $stmt->close();
+  }
+  if ($hay) $hay->free();
+}
+
+function uploads_root(): string {
+  return dirname(__DIR__) . DIRECTORY_SEPARATOR . 'uploads' . DIRECTORY_SEPARATOR . 'trabajos';
+}
+
+function tipos_archivo_ok(): array {
+  return [
+    'pdf' => ['application/pdf'],
+    'doc' => ['application/msword', 'application/octet-stream'],
+    'docx' => ['application/vnd.openxmlformats-officedocument.wordprocessingml.document', 'application/zip', 'application/octet-stream'],
+    'xls' => ['application/vnd.ms-excel', 'application/octet-stream'],
+    'xlsx' => ['application/vnd.openxmlformats-officedocument.spreadsheetml.sheet', 'application/zip', 'application/octet-stream'],
+    'jpg' => ['image/jpeg'],
+    'jpeg' => ['image/jpeg'],
+    'png' => ['image/png']
+  ];
+}
+
+function archivos_de_registros(mysqli $db, array $ids): array {
+  if (!$ids) return [];
+  $ph = implode(',', array_fill(0, count($ids), '?'));
+  $rows = db_query(
+    $db,
+    "SELECT id, trabajo_id, nombre_original, tipo_mime, tamano, fecha_subida, ruta
+     FROM trabajo_archivos WHERE trabajo_id IN ({$ph}) ORDER BY fecha_subida ASC, id ASC",
+    array_map('intval', $ids)
+  );
+  $map = [];
+  foreach ($rows as $r) {
+    $tid = (string)$r['trabajo_id'];
+    if (!isset($map[$tid])) $map[$tid] = [];
+    $rel = str_replace('\\', '/', (string)$r['ruta']);
+    $map[$tid][] = [
+      'id' => (int)$r['id'],
+      'trabajo_id' => (int)$r['trabajo_id'],
+      'nombre_original' => $r['nombre_original'],
+      'tipo_mime' => $r['tipo_mime'],
+      'tamano' => (int)$r['tamano'],
+      'fecha_subida' => $r['fecha_subida'],
+      'disponible' => strpos($rel, 'uploads/trabajos/') === 0
+    ];
+  }
+  return $map;
+}
+
+function lista_uploads(string $field): array {
+  if (empty($_FILES[$field])) return [];
+  $f = $_FILES[$field];
+  if (!is_array($f['name'])) return [$f];
+  $out = [];
+  foreach ($f['name'] as $i => $name) {
+    $out[] = [
+      'name' => $name,
+      'type' => $f['type'][$i] ?? '',
+      'tmp_name' => $f['tmp_name'][$i] ?? '',
+      'error' => $f['error'][$i] ?? UPLOAD_ERR_NO_FILE,
+      'size' => $f['size'][$i] ?? 0
+    ];
+  }
+  return $out;
 }
 
 function historial_insert(mysqli $db, array $row): void {
@@ -171,7 +269,24 @@ $p = rtrim(api_path(), '/') ?: '/api';
 
 try {
   require dirname(__DIR__) . '/config.php';
+  require dirname(__DIR__) . '/auth.php';
   ensure_app_tables($conexion);
+  auth_boot($conexion);
+
+  if ($p === '/api/auth/login' && $method === 'POST') {
+    $body = read_body();
+    $u = auth_login($conexion, (string)($body['usuario'] ?? ''), (string)($body['password'] ?? ''));
+    send(200, ['ok' => true, 'usuario' => $u]);
+  }
+  if ($p === '/api/auth/logout' && $method === 'POST') {
+    auth_logout();
+    send(200, ['ok' => true]);
+  }
+  if ($p === '/api/auth/yo' && $method === 'GET') {
+    send(200, auth_publico_usuario());
+  }
+
+  auth_exigir_api($p, $method);
 
   if ($p === '/api/salud' && $method === 'GET') {
     db_query($conexion, 'SELECT 1 AS ok');
@@ -349,6 +464,12 @@ try {
        LIMIT {$limit} OFFSET {$offset}",
       $params
     );
+    $ids = array_map(static fn($r) => (int)$r['id'], $rows);
+    $archMap = archivos_de_registros($conexion, $ids);
+    foreach ($rows as &$row) {
+      $row['archivos'] = $archMap[(string)$row['id']] ?? [];
+    }
+    unset($row);
     send(200, ['page' => $pl['page'], 'limit' => $pl['limit'], 'total' => (int)$totalRows[0]['n'], 'rows' => $rows]);
   }
 
@@ -428,7 +549,7 @@ try {
           $resD['nombre'], empty_to_null($b['fungio'] ?? null), empty_to_null($b['punto'] ?? null), empty_to_null($b['ciudad'] ?? null),
           empty_to_null($b['no_caja'] ?? null), empty_to_null($b['capturo'] ?? null), empty_to_null($b['fecha_captura'] ?? null),
           empty_to_null($b['archivo'] ?? null), empty_to_null($b['digital'] ?? null), empty_to_null($b['programa'] ?? null),
-          $resD['noEmp'], empty_to_null($b['observaciones'] ?? null), empty_to_null($b['pdf'] ?? null), empty_to_null($b['cd'] ?? null),
+          $resD['noEmp'], empty_to_null($b['observaciones'] ?? null), array_key_exists('pdf', $b) ? empty_to_null($b['pdf']) : ($prev[0]['pdf'] ?? null), empty_to_null($b['cd'] ?? null),
           $resD['id'], $id
         ]
       );
@@ -679,6 +800,143 @@ try {
     ]);
   }
 
+  if ($p === '/api/constancias/concentrado' && $method === 'GET') {
+    $persona = strtolower(trim((string)($_GET['persona'] ?? 'docente')));
+    if ($persona !== 'docente' && $persona !== 'alumno') send(400, ['error' => 'Elige docente o alumno.']);
+    $personaId = (int)($_GET['id'] ?? 0);
+    $personaNombre = trim((string)($_GET['nombre'] ?? ''));
+    if ($personaId < 1 && strlen($personaNombre) < 2) send(400, ['error' => 'Selecciona un docente o un alumno.']);
+    $rawTipos = trim((string)($_GET['tipos'] ?? ''));
+    $pedidos = array_values(array_filter(array_map('trim', explode(',', $rawTipos))));
+    $permitidos = ['3.3.1' => true, '3.3.2' => true, '3.3.3' => true];
+    $tipos = [];
+    foreach ($pedidos as $t) {
+      if (!isset($permitidos[$t])) send(400, ['error' => 'Tipo de constancia no válido. Solo 3.3.1, 3.3.2 o 3.3.3.']);
+      if (!in_array($t, $tipos, true)) $tipos[] = $t;
+    }
+    $anio = trim((string)($_GET['anio'] ?? ''));
+    $desde = trim((string)($_GET['desde'] ?? ''));
+    $hasta = trim((string)($_GET['hasta'] ?? ''));
+    $hayPlazo = preg_match('/^\\d{4}$/', $anio) || preg_match('/^\\d{4}-\\d{2}-\\d{2}$/', $desde) || preg_match('/^\\d{4}-\\d{2}-\\d{2}$/', $hasta);
+    if (!$tipos) {
+      if ($hayPlazo) $tipos = ['3.3.1', '3.3.2', '3.3.3'];
+      else send(400, ['error' => 'Marca al menos un tipo de constancia, o pon un plazo para tomar todas.']);
+    }
+    $likes = [];
+    foreach ($tipos as $t) $likes[] = 'b.punto LIKE ?';
+    $params = [];
+    $wherePersona = '';
+    $personaOut = ['rol' => $persona, 'id' => $personaId ?: null, 'nombre' => $personaNombre];
+    if ($persona === 'docente') {
+      $doc = null;
+      if ($personaId > 0) {
+        $docs = db_query($conexion, 'SELECT id, nombre, num_empleado, sexo FROM docentes WHERE id = ?', [$personaId]);
+        if (!$docs) send(404, ['error' => 'Docente no encontrado']);
+        $doc = $docs[0];
+      } else {
+        $docs = db_query($conexion, 'SELECT id, nombre, num_empleado, sexo FROM docentes WHERE nombre = ? LIMIT 1', [$personaNombre]);
+        $doc = $docs[0] ?? null;
+      }
+      if ($doc) {
+        $personaOut = ['rol' => 'docente', 'id' => (int)$doc['id'], 'nombre' => $doc['nombre'], 'num_empleado' => $doc['num_empleado'], 'sexo' => $doc['sexo']];
+        $wherePersona = '(b.docente_id = ? OR b.docente = ?)';
+        $params[] = (int)$doc['id'];
+        $params[] = $doc['nombre'];
+      } else {
+        $wherePersona = 'b.docente = ?';
+        $params[] = $personaNombre;
+      }
+    } else {
+      $alu = null;
+      if ($personaId > 0) {
+        $rows = db_query($conexion, 'SELECT id, nombre FROM alumnos WHERE id = ?', [$personaId]);
+        if (!$rows) send(404, ['error' => 'Alumno no encontrado']);
+        $alu = $rows[0];
+      } else {
+        $rows = db_query($conexion, 'SELECT id, nombre FROM alumnos WHERE nombre = ? LIMIT 1', [$personaNombre]);
+        $alu = $rows[0] ?? ['id' => 0, 'nombre' => $personaNombre];
+      }
+      $personaOut = ['rol' => 'alumno', 'id' => (int)($alu['id'] ?? 0) ?: null, 'nombre' => $alu['nombre']];
+      $wherePersona = '(b.alumno LIKE ? OR EXISTS (
+          SELECT 1 FROM bd_alumnos ba JOIN alumnos a ON a.id = ba.alumno_id
+          WHERE ba.bd_id = b.id AND (a.id = ? OR a.nombre = ?)
+        ))';
+      $params[] = '%' . $alu['nombre'] . '%';
+      $params[] = (int)($alu['id'] ?? 0);
+      $params[] = $alu['nombre'];
+    }
+    $wherePlazo = '';
+    if (preg_match('/^\\d{4}-\\d{2}-\\d{2}$/', $desde) || preg_match('/^\\d{4}-\\d{2}-\\d{2}$/', $hasta)) {
+      if (preg_match('/^\\d{4}-\\d{2}-\\d{2}$/', $desde)) { $wherePlazo .= ' AND DATE(b.fecha_elaboracion) >= ?'; $params[] = $desde; }
+      if (preg_match('/^\\d{4}-\\d{2}-\\d{2}$/', $hasta)) { $wherePlazo .= ' AND DATE(b.fecha_elaboracion) <= ?'; $params[] = $hasta; }
+    } elseif (preg_match('/^\\d{4}$/', $anio)) {
+      $wherePlazo .= ' AND (b.anio = ? OR YEAR(b.fecha_elaboracion) = ?)';
+      $params[] = (int)$anio;
+      $params[] = (int)$anio;
+    }
+    foreach ($tipos as $t) $params[] = '%' . $t . '%';
+    $filas = db_query(
+      $conexion,
+      "SELECT b.id, b.anio, b.folio, b.alumno, b.grado, b.titulo_tesis, b.fecha_elaboracion,
+              b.docente, b.fungio, b.punto, b.programa, b.docente_id,
+              d.sexo AS docente_sexo, d.num_empleado
+       FROM bd b
+       LEFT JOIN docentes d ON d.id = b.docente_id
+       WHERE $wherePersona
+         $wherePlazo
+         AND (" . implode(' OR ', $likes) . ")
+       ORDER BY
+         CASE
+           WHEN b.punto LIKE '%3.3.1%' THEN 1
+           WHEN b.punto LIKE '%3.3.2%' THEN 2
+           WHEN b.punto LIKE '%3.3.3%' THEN 3
+           ELSE 9
+         END,
+         b.fecha_elaboracion IS NULL, b.fecha_elaboracion ASC, b.id ASC
+       LIMIT 200",
+      $params
+    );
+    $tipoDe = static function ($punto) {
+      $p = strtoupper((string)$punto);
+      if (strpos($p, '3.3.2') !== false) return '3.3.2';
+      if (strpos($p, '3.3.3') !== false) return '3.3.3';
+      if (strpos($p, '3.3.1') !== false) return '3.3.1';
+      return null;
+    };
+    $conteos = ['3.3.1' => 0, '3.3.2' => 0, '3.3.3' => 0];
+    $rows = [];
+    foreach ($filas as $r) {
+      $tipo = $tipoDe($r['punto']);
+      if (!$tipo || !in_array($tipo, $tipos, true)) continue;
+      $conteos[$tipo]++;
+      $rows[] = [
+        'id' => (int)$r['id'],
+        'tipo' => $tipo,
+        'folio' => $r['folio'],
+        'alumno' => $r['alumno'],
+        'grado' => $r['grado'],
+        'titulo_tesis' => $r['titulo_tesis'],
+        'fecha_elaboracion' => $r['fecha_elaboracion'],
+        'fungio' => $r['fungio'],
+        'punto' => $r['punto'],
+        'docente' => $r['docente'] ?: '',
+        'sexo' => $r['docente_sexo'] ?: '',
+        'empleado' => $r['num_empleado'] ?: ''
+      ];
+    }
+    send(200, [
+      'persona' => $personaOut,
+      'tipos' => $tipos,
+      'anio' => preg_match('/^\\d{4}$/', $anio) ? $anio : '',
+      'desde' => preg_match('/^\\d{4}-\\d{2}-\\d{2}$/', $desde) ? $desde : '',
+      'hasta' => preg_match('/^\\d{4}-\\d{2}-\\d{2}$/', $hasta) ? $hasta : '',
+      'conteos' => $conteos,
+      'total' => count($rows),
+      'limitado' => count($filas) >= 200,
+      'rows' => $rows
+    ]);
+  }
+
   if ($p === '/api/constancias' && $method === 'GET') {
     $folio = trim((string)($_GET['folio'] ?? ''));
     if ($folio === '') send(400, ['error' => 'Escribe el folio.']);
@@ -851,6 +1109,151 @@ try {
       );
     }
     send(200, ['found' => true, 'tipo' => $tipo, 'rows' => $rows, 'relacionados' => $relacionados]);
+  }
+
+  if (preg_match('#^/api/bd/(\\d+)/archivos$#', $p, $archPath)) {
+    $trabajoId = (int)$archPath[1];
+    $existe = db_query($conexion, 'SELECT id FROM bd WHERE id = ?', [$trabajoId]);
+    if (!$existe) send(404, ['error' => 'Registro no encontrado']);
+    if ($method === 'GET') {
+      $map = archivos_de_registros($conexion, [$trabajoId]);
+      send(200, ['archivos' => $map[(string)$trabajoId] ?? []]);
+    }
+    if ($method === 'POST') {
+      if (!is_admin()) send(403, ['error' => 'Solo el administrador puede subir archivos.']);
+      $maxBytes = 10 * 1024 * 1024;
+      $permitidos = tipos_archivo_ok();
+      $dir = uploads_root() . DIRECTORY_SEPARATOR . $trabajoId;
+      if (!is_dir($dir) && !mkdir($dir, 0755, true) && !is_dir($dir)) {
+        send(500, ['error' => 'No se pudo crear la carpeta de archivos en el servidor.']);
+      }
+      $subidos = [];
+      $errores = [];
+      foreach (lista_uploads('archivos') as $file) {
+        if (($file['error'] ?? UPLOAD_ERR_NO_FILE) === UPLOAD_ERR_NO_FILE) continue;
+        if (($file['error'] ?? 0) !== UPLOAD_ERR_OK) {
+          $errores[] = 'No se pudo leer “' . ($file['name'] ?? 'archivo') . '”.';
+          continue;
+        }
+        $orig = basename((string)($file['name'] ?? 'archivo'));
+        $ext = strtolower(pathinfo($orig, PATHINFO_EXTENSION));
+        if (!isset($permitidos[$ext])) {
+          $errores[] = $orig . ': tipo no permitido. Usa PDF, Word, Excel, JPG o PNG.';
+          continue;
+        }
+        if ((int)$file['size'] > $maxBytes) {
+          $errores[] = $orig . ': supera el máximo de 10 MB.';
+          continue;
+        }
+        $mime = '';
+        if (is_file($file['tmp_name'])) {
+          $fi = new finfo(FILEINFO_MIME_TYPE);
+          $mime = (string)$fi->file($file['tmp_name']);
+        }
+        $okMime = in_array($mime, $permitidos[$ext], true) || $mime === '' || $mime === 'application/octet-stream';
+        if (!$okMime) {
+          $errores[] = $orig . ': el contenido no coincide con la extensión.';
+          continue;
+        }
+        $guardado = bin2hex(random_bytes(16)) . '.' . $ext;
+        $dest = $dir . DIRECTORY_SEPARATOR . $guardado;
+        $rel = 'uploads/trabajos/' . $trabajoId . '/' . $guardado;
+        if (!move_uploaded_file($file['tmp_name'], $dest)) {
+          $errores[] = $orig . ': no se pudo guardar en el servidor.';
+          continue;
+        }
+        $ins = db_exec(
+          $conexion,
+          'INSERT INTO trabajo_archivos (trabajo_id, nombre_original, nombre_guardado, ruta, tipo_mime, tamano) VALUES (?, ?, ?, ?, ?, ?)',
+          [$trabajoId, $orig, $guardado, $rel, $mime ?: null, (int)$file['size']]
+        );
+        $subidos[] = [
+          'id' => (int)$ins['insertId'],
+          'trabajo_id' => $trabajoId,
+          'nombre_original' => $orig,
+          'tipo_mime' => $mime,
+          'tamano' => (int)$file['size']
+        ];
+      }
+      if (!$subidos && $errores) send(400, ['error' => implode(' ', $errores), 'errores' => $errores]);
+      if (!$subidos) send(400, ['error' => 'Elige uno o más archivos.']);
+      send(201, ['archivos' => $subidos, 'errores' => $errores]);
+    }
+  }
+
+  if ($p === '/api/usuarios' && $method === 'GET') {
+    requerirAdmin();
+    $rows = db_query(
+      $conexion,
+      'SELECT id, nombre, usuario, rol, activo, fecha_creacion, ultimo_acceso FROM usuarios ORDER BY rol, nombre'
+    );
+    send(200, ['rows' => $rows]);
+  }
+  if ($p === '/api/usuarios' && $method === 'POST') {
+    requerirAdmin();
+    $body = read_body();
+    $nombre = trim((string)($body['nombre'] ?? ''));
+    $usuario = trim((string)($body['usuario'] ?? ''));
+    $pass = (string)($body['password'] ?? '');
+    if ($nombre === '' || $usuario === '' || $pass === '') send(400, ['error' => 'Nombre, usuario y contraseña son obligatorios.']);
+    if (strlen($pass) < 8) send(400, ['error' => 'La contraseña debe tener al menos 8 caracteres.']);
+    $dup = db_query($conexion, 'SELECT id FROM usuarios WHERE usuario = ?', [$usuario]);
+    if ($dup) send(409, ['error' => 'Ese usuario ya existe.']);
+    $hash = password_hash($pass, PASSWORD_DEFAULT);
+    $ins = db_exec(
+      $conexion,
+      'INSERT INTO usuarios (nombre, usuario, password_hash, rol, activo) VALUES (?, ?, ?, ?, 1)',
+      [$nombre, $usuario, $hash, 'consulta']
+    );
+    send(201, ['ok' => true, 'id' => $ins['insertId']]);
+  }
+  if (preg_match('#^/api/usuarios/(\\d+)$#', $p, $up) && $method === 'PUT') {
+    $yo = requerirAdmin();
+    $id = (int)$up[1];
+    $rows = db_query($conexion, 'SELECT id, rol FROM usuarios WHERE id = ?', [$id]);
+    if (!$rows) send(404, ['error' => 'Usuario no encontrado']);
+    $body = read_body();
+    $nombre = isset($body['nombre']) ? trim((string)$body['nombre']) : null;
+    $pass = isset($body['password']) ? (string)$body['password'] : '';
+    $activo = array_key_exists('activo', $body) ? ((int)$body['activo'] ? 1 : 0) : null;
+    if ($rows[0]['rol'] === 'admin' && $activo === 0) send(403, ['error' => 'No tienes permiso']);
+    if ($id === $yo['id'] && $activo === 0) send(403, ['error' => 'No puedes desactivar tu propia cuenta.']);
+    if ($nombre !== null && $nombre !== '') {
+      db_exec($conexion, 'UPDATE usuarios SET nombre = ? WHERE id = ?', [$nombre, $id]);
+    }
+    if ($activo !== null) {
+      db_exec($conexion, 'UPDATE usuarios SET activo = ? WHERE id = ?', [$activo, $id]);
+    }
+    if ($pass !== '') {
+      if (strlen($pass) < 8) send(400, ['error' => 'La contraseña debe tener al menos 8 caracteres.']);
+      db_exec($conexion, 'UPDATE usuarios SET password_hash = ? WHERE id = ?', [password_hash($pass, PASSWORD_DEFAULT), $id]);
+    }
+    send(200, ['ok' => true]);
+  }
+  if (preg_match('#^/api/usuarios/(\\d+)$#', $p, $up) && $method === 'DELETE') {
+    $yo = requerirAdmin();
+    $id = (int)$up[1];
+    if ($id === $yo['id']) send(403, ['error' => 'No puedes eliminar tu propia cuenta.']);
+    $rows = db_query($conexion, 'SELECT id, rol FROM usuarios WHERE id = ?', [$id]);
+    if (!$rows) send(404, ['error' => 'Usuario no encontrado']);
+    if ($rows[0]['rol'] === 'admin') send(403, ['error' => 'No tienes permiso']);
+    db_exec($conexion, 'DELETE FROM usuarios WHERE id = ?', [$id]);
+    send(200, ['ok' => true]);
+  }
+
+  if (preg_match('#^/api/archivos/(\\d+)$#', $p, $filePath) && $method === 'DELETE') {
+    if (!is_admin()) send(403, ['error' => 'Solo el administrador puede eliminar archivos.']);
+    $fid = (int)$filePath[1];
+    $rows = db_query($conexion, 'SELECT id, ruta FROM trabajo_archivos WHERE id = ?', [$fid]);
+    if (!$rows) send(404, ['error' => 'Archivo no encontrado']);
+    $rel = str_replace('\\', '/', (string)$rows[0]['ruta']);
+    if (strpos($rel, 'uploads/trabajos/') !== 0 || strpos($rel, '..') !== false) {
+      send(400, ['error' => 'Ruta no válida.']);
+    }
+    $abs = dirname(__DIR__) . DIRECTORY_SEPARATOR . str_replace('/', DIRECTORY_SEPARATOR, $rel);
+    db_exec($conexion, 'DELETE FROM trabajo_archivos WHERE id = ?', [$fid]);
+    if (is_file($abs)) @unlink($abs);
+    send(200, ['ok' => true]);
   }
 
   send(404, ['error' => 'Ruta no encontrada']);

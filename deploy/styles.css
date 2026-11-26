@@ -94,9 +94,9 @@
   .note.sage{ background:var(--sage-bg); border-left-color:var(--sage); }
 
   .view-only{ display:none; }
-  body.role-usuario .admin-only{ display:none !important; }
-  body.role-usuario .view-only{ display:inline-block; }
-  body.role-usuario .readonly-note{ display:block; }
+  body.role-usuario .admin-only, body.role-consulta .admin-only{ display:none !important; }
+  body.role-usuario .view-only, body.role-consulta .view-only{ display:inline-block; }
+  body.role-usuario .readonly-note, body.role-consulta .readonly-note{ display:block; }
   .readonly-note{ display:none; font-size:12px; color:var(--ink-soft); background:var(--brick-bg); border-left:3px solid var(--brick); padding:11px 13px; margin-bottom:18px; }
   .view-tag{ font-size:11px; padding:2px 8px; background:#EDEAE0; color:var(--ink-soft); }
 
@@ -252,41 +252,49 @@ input.bd-folio:focus{ outline:none; border-color:var(--navy); box-shadow:0 0 0 3
 .act-table td:nth-child(2){ text-align:left; }
 .act-table tr.act-alto td{ background:#702F7A !important; color:#fff !important; }
 .act-table tr.act-cero td{ background:#5c1a1a !important; color:#fff !important; }
+.cc-tipos{ display:flex; gap:16px; flex-wrap:wrap; align-items:center; padding-top:4px; }
+.cc-check{ font-size:13.5px; color:var(--ink); font-weight:500; display:flex; align-items:center; gap:6px; cursor:pointer; }
+.cc-check input{ width:16px; height:16px; }
 .c-buscarow{ align-items:end; }
 .c-buscarow .field{ margin-bottom:0; }
 .carta-acciones{ display:flex; gap:10px; flex-wrap:wrap; align-items:center; margin: 0 0 10px; }
 .carta{
-  width:8.5in; margin:0 auto 14px; padding:.6in .75in .7in;
+  width:8.5in; max-width:100%; margin:0 auto 14px; padding:2cm;
   display:flex; flex-direction:column; box-sizing:border-box;
   background:#fff; color:#111; border:1px solid var(--line);
-  font-family: Arial, Helvetica, sans-serif; font-size:11.5pt; line-height:1.45;
+  font-family: Arial, Helvetica, sans-serif; font-size:11pt; line-height:1.32;
 }
-.carta-head{ display:flex; justify-content:space-between; align-items:flex-start; gap:16px; margin:0 0 8px; }
-.carta-logo{ height:92px; width:auto; max-width:42%; object-fit:contain; }
-.carta-logo-fca{ height:102px; }
-.carta-ref{ text-align:right; font-size:11.5pt; line-height:1.45; margin:4px 0 16px; }
+.carta-head{ display:flex; justify-content:space-between; align-items:flex-start; gap:12px; margin:0 0 6px; }
+.carta-logo{ height:68px; width:auto; max-width:40%; object-fit:contain; }
+.carta-logo-fca{ height:76px; }
+.carta-ref{ text-align:right; font-size:11pt; line-height:1.32; margin:2px 0 10px; }
 .carta-ref .ref-label{ font-weight:700; letter-spacing:.02em; }
 .carta-ref .ref-punto{ font-weight:700; text-transform:uppercase; }
 .carta-folio-ok{ font-weight:700; }
 .carta-folio-falta{ display:inline-block; background:#111; color:#fff; font-weight:700; padding:1px 8px; }
-.carta p{ margin:0 0 12px; text-align:justify; text-justify:inter-word; }
-.carta .dest{ text-align:left; font-weight:700; margin-bottom:14px; }
+.carta p{ margin:0 0 8px; text-align:justify; text-justify:inter-word; }
+.carta .dest{ text-align:left; font-weight:700; margin-bottom:10px; }
 .carta-table{
-  width:100%; border-collapse:separate; border-spacing:0;
-  margin:14px 0 0; font-family:Arial, Helvetica, sans-serif; font-size:11pt;
+  width:100%; max-width:100%; border-collapse:separate; border-spacing:0;
+  margin:8px 0 0; font-family:Arial, Helvetica, sans-serif; font-size:11pt;
   table-layout:fixed; border:1px solid #111;
 }
 .carta-table th, .carta-table td{
-  border:1px solid #111; padding:10px 8px; text-align:center; vertical-align:middle;
-  background:#fff; color:#111; white-space:normal; overflow-wrap:break-word; word-break:normal;
-  box-sizing:border-box; line-height:1.35;
+  border:1px solid #111; padding:6px 6px; text-align:center; vertical-align:middle;
+  background:#fff; color:#111; white-space:normal; overflow-wrap:anywhere; word-break:break-word;
+  box-sizing:border-box; line-height:1.25;
 }
-.carta-table th{ font-size:9.5pt; letter-spacing:0; text-transform:uppercase; font-weight:700; line-height:1.25; }
+.carta-table th{ font-size:9pt; letter-spacing:0; text-transform:uppercase; font-weight:700; line-height:1.2; }
 .carta-table td.nom{ text-align:left; }
-.carta-table td.fecha{ white-space:nowrap; padding:12px 8px 14px; }
-.carta-cierre{ margin-top:48px; text-align:center; padding-top:4px; line-height:1.5; }
+.carta-table td.fecha{ white-space:normal; padding:6px; }
+.carta-cierre{ margin-top:22px; text-align:center; padding-top:2px; line-height:1.35; }
 .carta-cierre p{ text-align:center; margin:0; }
-.carta-firma{ margin-top:44px; font-weight:700; }
+.carta-firma{ margin-top:26px; font-weight:700; }
+.archivos-lista{ margin:0; padding-left:16px; font-size:11px; line-height:1.35; max-width:220px; }
+.archivos-lista li{ margin:0 0 2px; word-break:break-word; }
+a.archivo-dl{ color:var(--navy); }
+.bd-archivos-item{ display:flex; align-items:center; justify-content:space-between; gap:10px; padding:6px 0; border-bottom:1px solid var(--line); font-size:13px; }
+.bd-archivos-item span{ word-break:break-word; }
 .carta.oficio{
   width:216mm; min-height:340mm; font-size:12pt; line-height:1.5; padding:14mm 16mm 12mm;
 }
@@ -327,27 +335,42 @@ input.bd-folio:focus{ outline:none; border-color:var(--navy); box-shadow:0 0 0 3
 @page OficioHoja{ size:216mm 340mm portrait; margin:14mm 16mm 14mm 16mm; }
 @media print{
   html, body{ margin:0 !important; padding:0 !important; height:auto !important; background:#fff !important; overflow:visible !important; }
-  .topbar, .rail, .toast, #auth-gate, .carta-acciones, .note,
+  .topbar, .rail, .toast, #guest-shell, .carta-acciones, .note,
   .section > h2, .section > .lede, .section > .readonly-note, .section > .filterrow,
-  #c-card-ind, #c-card-var, #cc-letter, #c-modorow, #c-filterrow,
+  #c-card-ind, #c-card-var, #c-modorow, #c-filterrow,
   #sec-asignacion .card{ display:none !important; }
   .section{ display:none !important; }
   #sec-constancias:has(#constancia-print),
   #sec-asignacion:has(#constancia-print){ display:block !important; }
-  .app, .main, .sheet, #c-letterwrap, #as-oficiowrap{ padding:0 !important; margin:0 !important; max-width:none !important; width:auto !important; background:#fff !important; overflow:visible !important; }
+  .app, .main, .sheet, #c-letterwrap, #cc-letter, #as-oficiowrap{ padding:0 !important; margin:0 !important; max-width:none !important; width:auto !important; background:#fff !important; overflow:visible !important; }
+  #cc-letter:has(#constancia-print){ display:block !important; }
   #constancia-print{ display:block !important; overflow:visible !important; }
   .carta{
     width:100% !important; max-width:none; min-height:0 !important; height:auto !important;
     margin:0 !important; padding:0 0 10px !important; border:none !important; box-shadow:none !important;
-    overflow:visible !important;
+    overflow:visible !important; page-break-inside:avoid; break-inside:avoid;
   }
+  #constancia-print .carta + .carta{ page-break-before:always; break-before:page; }
   .carta.oficio{ page:OficioHoja; page-break-after:always; break-after:page; padding:0 !important; }
   .carta.oficio.oficio-p2{ page-break-after:auto; break-after:auto; }
   .carta-table{ overflow:visible !important; }
   .carta-table th, .carta-table td, .carta-table tr:hover td{ background:#fff !important; }
   .carta-table td.fecha{ padding-bottom:16px !important; }
 }
-#auth-gate{ min-height:100vh; display:flex; align-items:center; justify-content:center; padding:24px; }
-#auth-gate .card{ width:100%; max-width:440px; margin:0; }
-#auth-gate[hidden], #app-shell[hidden], #auth-gate [hidden]{ display:none !important; }
+#guest-shell{ min-height:100vh; }
+#guest-shell[hidden], #app-shell[hidden], #guest-shell [hidden]{ display:none !important; }
 #app-shell{ display:contents; }
+.guest-layout{ display:grid; gap:18px; max-width:1100px; margin:24px auto; padding:0 18px 40px; }
+.guest-intro{ margin:0; text-align:center; }
+.guest-intro .lede{ max-width:640px; margin-left:auto; margin-right:auto; }
+.guest-login{
+  width:min(420px, 100%);
+  margin:0 auto;
+  text-align:left;
+}
+.guest-login h3{ text-align:center; }
+.guest-login .btn{ width:100%; }
+.guest-demo-cta{ text-align:center; }
+.guest-demo-cta .lede{ max-width:640px; margin:0 auto 16px; }
+#demo-banner{ margin:0 0 16px; }
+#session-who{ font-size:12px; }
