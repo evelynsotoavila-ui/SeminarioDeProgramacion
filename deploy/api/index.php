@@ -159,14 +159,6 @@ function ensure_app_tables(mysqli $db): void {
       UNIQUE KEY uq_usuarios_usuario (usuario)
     ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci"
   );
-  $hay = $db->query("SELECT id FROM usuarios WHERE usuario = 'admin' LIMIT 1");
-  if ($hay && $hay->num_rows === 0) {
-    $hash = '$2y$10$JFyek3CHDcOtegDE9cIbPOe9nMQx/dp/h0e9wBhXyg.1GNSp1HKuK';
-    $stmt = $db->prepare('INSERT INTO usuarios (nombre, usuario, password_hash, rol, activo) VALUES (?, ?, ?, ?, 1)');
-    $stmt->execute(['Administrador', 'admin', $hash, 'admin']);
-    $stmt->close();
-  }
-  if ($hay) $hay->free();
 }
 
 function uploads_root(): string {
@@ -228,6 +220,17 @@ function lista_uploads(string $field): array {
     ];
   }
   return $out;
+}
+
+function rutas_archivos_trabajo(mysqli $db, int $trabajoId): array {
+  $rows = db_query($db, 'SELECT ruta FROM trabajo_archivos WHERE trabajo_id = ?', [$trabajoId]);
+  $paths = [];
+  foreach ($rows as $r) {
+    $rel = str_replace('\\', '/', (string)$r['ruta']);
+    if (strpos($rel, 'uploads/trabajos/') !== 0 || strpos($rel, '..') !== false) continue;
+    $paths[] = dirname(__DIR__) . DIRECTORY_SEPARATOR . str_replace('/', DIRECTORY_SEPARATOR, $rel);
+  }
+  return $paths;
 }
 
 function historial_insert(mysqli $db, array $row): void {
@@ -571,6 +574,38 @@ try {
     }
   }
 
+  if (preg_match('#^/api/bd/(\\d+)$#', $p, $bdDel) && $method === 'DELETE') {
+    if (!is_admin()) send(403, ['error' => 'Solo el administrador puede eliminar registros.']);
+    $id = (int)$bdDel[1];
+    $prev = db_query($conexion, 'SELECT * FROM bd WHERE id = ?', [$id]);
+    if (!$prev) send(404, ['error' => 'Registro no encontrado']);
+    $archivosFs = rutas_archivos_trabajo($conexion, $id);
+    $conexion->begin_transaction();
+    try {
+      db_exec($conexion, 'DELETE FROM trabajo_archivos WHERE trabajo_id = ?', [$id]);
+      db_exec($conexion, 'DELETE FROM bd_alumnos WHERE bd_id = ?', [$id]);
+      db_exec($conexion, 'DELETE FROM bd WHERE id = ?', [$id]);
+      if (!empty($prev[0]['docente_id'])) renumerar_no_tesis($conexion, $prev[0]['docente_id']);
+      historial_insert($conexion, [
+        'tipo' => 'Baja BD',
+        'valor_anterior' => ($prev[0]['docente'] ?? '') . ' · ' . ($prev[0]['titulo_tesis'] ?? ''),
+        'valor_nuevo' => '',
+        'usuario' => usuario_de(null),
+        'detalle' => 'Registro id ' . $id
+      ]);
+      $conexion->commit();
+    } catch (Throwable $e) {
+      $conexion->rollback();
+      throw $e;
+    }
+    foreach ($archivosFs as $abs) {
+      if (is_file($abs)) @unlink($abs);
+    }
+    $dir = uploads_root() . DIRECTORY_SEPARATOR . $id;
+    if (is_dir($dir)) @rmdir($dir);
+    send(200, ['ok' => true]);
+  }
+
   if ($p === '/api/tesis' && $method === 'POST') {
     if (!is_admin()) send(403, ['error' => 'Solo el administrador puede registrar tesis.']);
     $body = read_body();
@@ -729,6 +764,24 @@ try {
       }
       $emp = empty_to_null($body['num_empleado'] ?? null);
       if ($emp) db_exec($conexion, 'UPDATE bd SET no_empleado = ? WHERE docente_id = ?', [$emp, $id]);
+      send(200, ['ok' => true]);
+    }
+    if ($method === 'DELETE') {
+      if (!is_admin()) send(403, ['error' => 'Solo el administrador puede eliminar docentes.']);
+      $prev = db_query($conexion, 'SELECT * FROM docentes WHERE id = ?', [$id]);
+      if (!$prev) send(404, ['error' => 'Docente no encontrado']);
+      $tesis = db_query($conexion, 'SELECT COUNT(*) AS n FROM bd WHERE docente_id = ?', [$id]);
+      if ((int)$tesis[0]['n'] > 0) send(409, ['error' => 'No se puede borrar: el docente tiene tesis vinculadas.']);
+      $asig = db_query($conexion, 'SELECT COUNT(*) AS n FROM bd_asignacion WHERE docente_id = ?', [$id]);
+      if ((int)$asig[0]['n'] > 0) send(409, ['error' => 'No se puede borrar: el docente tiene asignaciones.']);
+      db_exec($conexion, 'DELETE FROM docentes WHERE id = ?', [$id]);
+      historial_insert($conexion, [
+        'tipo' => 'Baja docente',
+        'valor_anterior' => $prev[0]['nombre'] ?? '',
+        'valor_nuevo' => '',
+        'usuario' => usuario_de(null),
+        'detalle' => 'Docente id ' . $id
+      ]);
       send(200, ['ok' => true]);
     }
     if ($method === 'GET') {

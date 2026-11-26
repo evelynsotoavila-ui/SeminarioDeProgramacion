@@ -6,6 +6,9 @@ let authRol = 'consulta';
 let sessionUser = null;
 let adminMarkupStripped = false;
 const APP_BASE = (() => {
+  if (typeof window.APP_BASE === 'string' && window.APP_BASE) {
+    return String(window.APP_BASE).replace(/\/$/, '');
+  }
   const s = document.querySelector('script[src*="app.js"]');
   if (s) {
     try {

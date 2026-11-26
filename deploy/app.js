@@ -6,6 +6,9 @@ let authRol = 'consulta';
 let sessionUser = null;
 let adminMarkupStripped = false;
 const APP_BASE = (() => {
+  if (typeof window.APP_BASE === 'string' && window.APP_BASE) {
+    return String(window.APP_BASE).replace(/\/$/, '');
+  }
   const s = document.querySelector('script[src*="app.js"]');
   if (s) {
     try {
@@ -256,6 +259,27 @@ async function loadAll(){
     docs:docsBy[row.id]||[], documentos:filesBy[row.id]||[]
   }));
   emitidos = em.data.map(row=>({ id:row.id, fecha:row.fecha||'', tipo:row.tipo, dest:row.dest, docente:row.docente, detalle:row.detalle }));
+}
+async function refrescarDespuesDeCambio(){
+  actState.ready = false;
+  asState.ready = false;
+  try { await paintBdTotals(); } catch (_) {}
+  if (mysqlOk) {
+    try {
+      const docs = await apiGet('/api/docentes?page=1&limit=500');
+      docentes = (docs.rows || []).map(row => ({
+        id: row.id, nombre: row.nombre, empleado: row.num_empleado, telefono: row.telefono || '',
+        correo: row.correo || '', sexo: row.sexo || '', grado: row.grado || '', fechaReg: '', tesis: Number(row.no_tesis) || 0
+      }));
+      paintDocentesDatalist();
+    } catch (_) {}
+  }
+  await Promise.all([
+    renderAlumnos(true),
+    renderDocentes(),
+    bdLoad(true),
+    isAdminUi() ? renderUsuarios() : Promise.resolve()
+  ]);
 }
 async function saveEmitido(row){
   if (mysqlOk) {
@@ -1377,7 +1401,16 @@ document.getElementById('r-guardar').addEventListener('click', async ()=>{
   let tesisId = null;
   try {
     if (mysqlOk) {
-      await apiSend('/api/tesis', 'POST', {
+      const pendiente = document.getElementById('rd-file').files[0];
+      if (pendiente && !rDocs.some(d => d.file === pendiente)) {
+        rDocs.push({
+          tipo: document.getElementById('rd-tipo').value,
+          nombre: pendiente.name, size: pendiente.size,
+          fecha: document.getElementById('rd-fecha').value || today(),
+          file: pendiente
+        });
+      }
+      const created = await apiSend('/api/tesis', 'POST', {
         alumno, alumno_ids: rAlumnoIds, titulo, grado: rGradoSel, folio,
         fecha: document.getElementById('r-fecha').value || today(),
         ciudad: document.getElementById('r-ciudad').value,
@@ -1393,9 +1426,27 @@ document.getElementById('r-guardar').addEventListener('click', async ()=>{
           return { id: d && d.id, nombre: s.nombre.trim(), fungio: s.fungio || FUNGIO_OPTS[1] };
         })
       });
-      toast('Tesis guardada en MySQL. La actividad del docente se actualiza sola.');
-      actState.ready = false;
-      await loadAll();
+      const ids = (created && created.ids) || [];
+      const files = rDocs.map(d => d.file).filter(Boolean);
+      let avisos = [];
+      if (files.length && ids.length) {
+        for (const id of ids) {
+          const fd = new FormData();
+          for (const f of files) fd.append('archivos[]', f);
+          try {
+            const up = await apiUpload('/api/bd/'+id+'/archivos', fd);
+            if (up.errores && up.errores.length) avisos = avisos.concat(up.errores);
+          } catch (upErr) {
+            avisos.push(upErr.message || 'No se pudo subir un archivo');
+          }
+        }
+      } else if (files.length && !ids.length) {
+        avisos.push('La tesis se guardó, pero no se obtuvo el id para adjuntar archivos.');
+      }
+      toast(avisos.length
+        ? ('Tesis guardada. Archivos: ' + avisos.join(' '))
+        : (files.length ? 'Tesis y archivos guardados en MySQL.' : 'Tesis guardada en MySQL. La actividad del docente se actualiza sola.'));
+      await refrescarDespuesDeCambio();
       resetRegistro();
       return;
     }
@@ -1506,7 +1557,7 @@ function paintAlumnos(){
   }));
   document.querySelectorAll('.del-alu').forEach(b=>b.addEventListener('click', async ()=>{
     if(!confirm('¿Borrar este alumno?')) return;
-    try { await apiSend('/api/alumnos/'+b.dataset.id, 'DELETE'); toast('Alumno borrado'); renderAlumnos(true); }
+    try { await apiSend('/api/alumnos/'+b.dataset.id, 'DELETE'); toast('Alumno borrado'); await refrescarDespuesDeCambio(); }
     catch(err){ toast(err.message); }
   }));
 }
@@ -1555,7 +1606,7 @@ document.getElementById('a-agregar').addEventListener('click', async ()=>{
       document.getElementById('a-agregar').dataset.edit = '';
       document.getElementById('a-agregar').textContent = 'Registrar alumno';
       ['a-nombre','a-matricula'].forEach(id=>document.getElementById(id).value='');
-      renderAlumnos(true);
+      await refrescarDespuesDeCambio();
       toast(editId ? 'Alumno actualizado' : 'Alumno registrado');
       return;
     }
@@ -1604,7 +1655,7 @@ function paintDocentes(){
   mas.hidden = dState.rows.length >= dState.total;
   document.getElementById('d-tbody').innerHTML = dState.rows.length ? dState.rows.map(d=>`
     <tr>
-      ${isAdminUi()?`<td class="col-accion">${d.id ? `<button type="button" class="btn small edit-btn d-ed" data-id="${d.id}">Editar</button>` : ''}</td>`:''}
+      ${isAdminUi()?`<td class="col-accion">${d.id ? `<button type="button" class="btn small edit-btn d-ed" data-id="${d.id}">Editar</button><button type="button" class="btn ghost small del-btn d-del" data-id="${d.id}">Eliminar</button>` : ''}</td>`:''}
       <td>${d.no_num||'—'}</td>
       <td>${d.id ? `<a class="numlink d-open" data-id="${d.id}">${esc(d.nombre)}</a>` : esc(d.nombre)}</td>
       <td>${esc(d.num_empleado)||'—'}</td>
@@ -1618,6 +1669,19 @@ function paintDocentes(){
   document.querySelectorAll('.d-ed').forEach(a=>a.addEventListener('click', ()=>{
     const d = dState.rows.find(x=>String(x.id)===a.dataset.id);
     if (d) fillDocenteForm(d);
+  }));
+  document.querySelectorAll('.d-del').forEach(a=>a.addEventListener('click', async ()=>{
+    const d = dState.rows.find(x=>String(x.id)===a.dataset.id);
+    const nom = d && d.nombre ? ' “'+d.nombre+'”' : '';
+    if (!confirm('¿Eliminar al docente'+nom+' de la base de datos?')) return;
+    try {
+      await apiSend('/api/docentes/'+a.dataset.id, 'DELETE');
+      toast('Docente eliminado');
+      if (String(document.getElementById('d-id').value) === String(a.dataset.id)) fillDocenteForm(null);
+      const box = document.getElementById('d-detalle');
+      if (box) box.innerHTML = '';
+      await refrescarDespuesDeCambio();
+    } catch (err) { toast(err.message); }
   }));
 }
 function fillDocenteForm(d){
@@ -1690,10 +1754,7 @@ document.getElementById('d-agregar').addEventListener('click', async ()=>{
       if (editId) await apiSend('/api/docentes/'+editId, 'PUT', payload);
       else await apiSend('/api/docentes', 'POST', payload);
       fillDocenteForm(null);
-      await loadAll();
-      renderDocentes();
-      paintDocentesDatalist();
-      actState.ready = false;
+      await refrescarDespuesDeCambio();
       toast(editId ? 'Docente actualizado en MySQL' : 'Docente registrado');
       return;
     }
@@ -1830,7 +1891,7 @@ function paintBdTable(){
   paintBdSortHeaders();
   document.getElementById('bd-tbody').innerHTML = rows.length ? rows.map(row=>`
     <tr>
-      ${isAdminUi()?`<td class="col-accion"><button type="button" class="btn small edit-btn bd-ed" data-id="${row.id}">Editar</button></td>`:''}
+      ${isAdminUi()?`<td class="col-accion"><button type="button" class="btn small edit-btn bd-ed" data-id="${row.id}">Editar</button><button type="button" class="btn ghost small del-btn bd-del" data-id="${row.id}">Eliminar</button></td>`:''}
       <td>${esc(row.no)||'—'}</td>
       <td>${esc(row.folio)||'—'}</td>
       <td class="alumno-cell">${esc(alumnoTxt(row.alumno))}</td>
@@ -1856,6 +1917,18 @@ function paintBdTable(){
   document.querySelectorAll('.bd-ed').forEach(a=>a.addEventListener('click', ()=>{
     const row = bdState.rows.find(r=>r.id===+a.dataset.id);
     if (row) fillBdForm(row);
+  }));
+  document.querySelectorAll('.bd-del').forEach(a=>a.addEventListener('click', async ()=>{
+    const row = bdState.rows.find(r=>r.id===+a.dataset.id);
+    const titulo = row && row.titulo_tesis ? ' “'+row.titulo_tesis+'”' : '';
+    if (!confirm('¿Eliminar este registro de la base de datos'+titulo+'? También se quitarán sus archivos.')) return;
+    try {
+      await apiSend('/api/bd/'+a.dataset.id, 'DELETE');
+      toast('Registro eliminado');
+      const editing = document.getElementById('bd-f-id').value;
+      if (String(editing) === String(a.dataset.id)) fillBdForm(null);
+      await refrescarDespuesDeCambio();
+    } catch (err) { toast(err.message); }
   }));
 }
 function fillBdForm(row){
@@ -2032,9 +2105,7 @@ document.getElementById('bd-guardar').addEventListener('click', async ()=>{
     await apiSend('/api/bd/'+id, 'PUT', body);
     toast('Registro actualizado en MySQL. La actividad docente se recalcula sola.');
     fillBdForm(null);
-    actState.ready = false;
-    await loadAll();
-    await bdLoad(true);
+    await refrescarDespuesDeCambio();
   } catch (err) { toast(err.message); }
 });
 function readBdFilters(){
@@ -2871,7 +2942,7 @@ async function renderUsuarios(){
       </tr>`;
     }).join('') || '<tr><td colspan="6">Sin usuarios.</td></tr>';
     tb.querySelectorAll('.u-act').forEach(b=>b.addEventListener('click', async ()=>{
-      try { await apiSend('/api/usuarios/'+b.dataset.id, 'PUT', { activo: Number(b.dataset.activo) }); toast('Cuenta actualizada'); renderUsuarios(); }
+      try { await apiSend('/api/usuarios/'+b.dataset.id, 'PUT', { activo: Number(b.dataset.activo) }); toast('Cuenta actualizada'); await refrescarDespuesDeCambio(); }
       catch(err){ toast(err.message); }
     }));
     tb.querySelectorAll('.u-pass').forEach(b=>b.addEventListener('click', async ()=>{
@@ -2882,7 +2953,7 @@ async function renderUsuarios(){
     }));
     tb.querySelectorAll('.u-del').forEach(b=>b.addEventListener('click', async ()=>{
       if (!confirm('¿Eliminar esta cuenta de consulta?')) return;
-      try { await apiSend('/api/usuarios/'+b.dataset.id, 'DELETE'); toast('Usuario eliminado'); renderUsuarios(); }
+      try { await apiSend('/api/usuarios/'+b.dataset.id, 'DELETE'); toast('Usuario eliminado'); await refrescarDespuesDeCambio(); }
       catch(err){ toast(err.message); }
     }));
   } catch (err) { toast(err.message); }
@@ -2952,7 +3023,7 @@ if (uCrear) uCrear.addEventListener('click', async ()=>{
     document.getElementById('u-usuario').value = '';
     document.getElementById('u-pass').value = '';
     toast('Usuario de consulta creado');
-    renderUsuarios();
+    await refrescarDespuesDeCambio();
   } catch (err) { toast(err.message); }
 });
 (async function boot(){

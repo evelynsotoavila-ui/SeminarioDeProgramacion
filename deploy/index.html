@@ -149,10 +149,11 @@
         <div id="r-docslots"></div>
 
         <h3 style="margin-top:22px;">Documentos de la tesis</h3>
+        <p class="lede" style="margin:0 0 8px;">PDF, Word, Excel o imagen. Máximo 10 MB. Al guardar la tesis quedan en Base de Datos (columna PDF).</p>
         <div class="row4">
           <div class="field"><label>Tipo de documento</label><select id="rd-tipo"></select></div>
           <div class="field"><label>Fecha del documento</label><input id="rd-fecha" type="date"></div>
-          <div class="field" style="grid-column:span 2;"><label>Archivo</label><input id="rd-file" type="file"></div>
+          <div class="field" style="grid-column:span 2;"><label>Archivo</label><input id="rd-file" type="file" accept=".pdf,.doc,.docx,.xls,.xlsx,.jpg,.jpeg,.png"></div>
         </div>
         <button type="button" class="btn ghost small" id="rd-add">Agregar documento</button>
         <div id="rd-list" style="margin-top:12px;"></div>

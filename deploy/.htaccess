@@ -2,12 +2,12 @@ DirectoryIndex index.html
 Options -Indexes
 
 <IfModule mod_authz_core.c>
-  <Files "config.php">
+  <FilesMatch "^(config\.php|auth\.php)$">
     Require all denied
-  </Files>
-  <Files "config.local.php">
+  </FilesMatch>
+  <FilesMatch "\.(ini|log|sql)$">
     Require all denied
-  </Files>
+  </FilesMatch>
 </IfModule>
 
 <IfModule mod_rewrite.c>

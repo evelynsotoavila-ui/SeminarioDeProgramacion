@@ -243,6 +243,7 @@ input.bd-folio:focus{ outline:none; border-color:var(--navy); box-shadow:0 0 0 3
 .excel-table tbody tr:nth-child(even) td.col-accion{ background:#e6e6e6; }
 .excel-table tbody tr:hover td.col-accion{ background:#efe2f3; }
 .btn.edit-btn{ padding:5px 10px; font-size:11px; }
+.btn.del-btn{ padding:5px 10px; font-size:11px; margin-left:4px; }
 .excel-table th[data-sort]{ cursor:pointer; }
 .excel-table th.sort-asc::after{ content:' ▲'; font-size:9px; }
 .excel-table th.sort-desc::after{ content:' ▼'; font-size:9px; }

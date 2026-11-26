@@ -4,9 +4,17 @@
  */
 
 function auth_cookie_path(): string {
+  if (defined('BASE_PATH')) return BASE_PATH;
   $uri = (string)($_SERVER['REQUEST_URI'] ?? '/');
   if (preg_match('#/progest(?:/|$)#', $uri)) return '/progest/';
   return '/';
+}
+
+function auth_cookie_secure(): bool {
+  if (!empty($_SERVER['HTTPS']) && $_SERVER['HTTPS'] !== 'off') return true;
+  if ((int)($_SERVER['SERVER_PORT'] ?? 0) === 443) return true;
+  $fwd = strtolower((string)($_SERVER['HTTP_X_FORWARDED_PROTO'] ?? ''));
+  return $fwd === 'https';
 }
 
 function auth_json_send(int $status, $body): void {
@@ -41,6 +49,7 @@ function auth_boot(?mysqli $db = null): void {
     session_set_cookie_params([
       'lifetime' => 0,
       'path' => auth_cookie_path(),
+      'secure' => auth_cookie_secure(),
       'httponly' => true,
       'samesite' => 'Lax',
     ]);
@@ -137,6 +146,7 @@ function auth_logout(): void {
     setcookie(session_name(), '', [
       'expires' => time() - 3600,
       'path' => $params['path'] ?: auth_cookie_path(),
+      'secure' => !empty($params['secure']) || auth_cookie_secure(),
       'httponly' => true,
       'samesite' => 'Lax',
     ]);
